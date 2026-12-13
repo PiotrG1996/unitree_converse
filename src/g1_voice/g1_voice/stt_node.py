@@ -78,6 +78,36 @@ _CT2_DIRS = (os.environ.get('CTRANSLATE2_LIB_DIR', ''),
              os.path.expanduser('~/CTranslate2/build'))
 
 
+def release_freed_memory():
+    """
+    Hand memory that Python and CTranslate2 have freed back to the OS.
+
+    Loading a Whisper model reads the whole model file into the heap, copies
+    it to the GPU and frees it, but glibc keeps the freed heap. Measured on
+    the G1: 1.6 GB of [heap] (the medium model file) sat untouched and was
+    pushed to swap. malloc_trim(0) returns it (small model: 581 -> 127 MB of
+    heap, decoding unaffected). Returns True if memory was released.
+    """
+    try:
+        return bool(ctypes.CDLL('libc.so.6').malloc_trim(0))
+    except (OSError, AttributeError):  # not glibc
+        return False
+
+
+def private_memory_mb():
+    """(resident anonymous MB, swapped MB) of this process, from /proc/self/status."""
+    values = {'RssAnon': 0, 'VmSwap': 0}
+    try:
+        with open('/proc/self/status') as status:
+            for line in status:
+                key = line.split(':', 1)[0]
+                if key in values:
+                    values[key] = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return values['RssAnon'], values['VmSwap']
+
+
 def _preload_ctranslate2(logger):
     """
     Load libctranslate2 by absolute path before faster_whisper imports it.
@@ -207,6 +237,13 @@ class STTNode(Node):
             self._transcribe(warm, 'en')
         except Exception as exc:  # noqa: BLE001 - the first turn will retry
             self.get_logger().warn('Whisper warm-up failed: {}'.format(exc))
+        before = private_memory_mb()
+        release_freed_memory()
+        after = private_memory_mb()
+        self.get_logger().info(
+            'Released freed model-loading memory: private {} -> {} MB '
+            '(resident {} -> {}, swapped {} -> {})'.format(
+                sum(before), sum(after), before[0], after[0], before[1], after[1]))
 
         self._trigger = threading.Event()
         self._stop = threading.Event()
@@ -386,6 +423,9 @@ class STTNode(Node):
                 self._last_turn_end = time.monotonic()
                 self._trigger.clear()
                 self._busy = False
+                # After the reply is on its way: decoding fragments the heap
+                # again, and a trim takes milliseconds.
+                release_freed_memory()
             # In a session, an empty turn listens again right away; the
             # session closes after max_empty_turns (wake_word_node).
             if self.continuous_mode and not published and not self._abort:
