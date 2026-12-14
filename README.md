@@ -28,6 +28,12 @@ parameter reference in its [README](src/g1_voice/README.md)), plus the
 - **Hold F1** (offline): push-to-talk for a single turn.
 - **START**: ends the session.
 
+**Spoken movement and camera (Aletta mode, needs the unitree_os workspace):**
+"walk forward two meters", "turn left" and "stop" go to the skill server;
+"go to the chair" starts an approach goal (preview-only until
+`approach_dry_run` is set to `false`); "what do you see?" asks the camera VLM.
+Details: [robot_state_node](src/g1_voice/README.md#robot_state_node-prompt-enrichment).
+
 **Always:** **F3** (labelled F2 on the pad) mutes or unmutes Aletta's replies;
 **SELECT** speaks the fixed `custom_say_text` introduction.
 
@@ -96,6 +102,8 @@ Nodes are started by [voice_real.launch.py](src/g1_voice/launch/voice_real.launc
 | `/g1/voice/say_text` | String | SELECT, manual -> tts | Speak exact text |
 | `/g1/voice/speak_enable` | Bool | F3 -> tts | Mute / unmute |
 | `/g1/robot_state` | String | robot_state | State block, every 30 s (diagnostics) |
+| `/g1/voice/vlm_handoff`, `/g1/voice/vlm_handoff_status` | Bool, String | robot_state <-> assistant_mode | LLM/VLM model lease for camera questions and approaches ([protocol](src/g1_voice/README.md#model-lease-handoff)) |
+| `/g1/voice/vlm_reply` | String | robot_state -> tts | Spoken replies that are not LLM turns |
 | `/g1/voice/assistant_mode` | String (latched) | assistant_mode -> stt, wake word | `aletta` / `unitree`: who answers |
 | `/public_network_status`, `/gpt_state` | String | robot -> assistant_mode | Robot internet state; Unitree assistant heartbeat |
 | `/api/robot_state/request` | unitree_api/Request | assistant_mode -> robot | `ServiceSwitch` for `chat_go` |
@@ -342,7 +350,11 @@ Per-node topics and all parameters: [src/g1_voice/README.md](src/g1_voice/README
 | `stt_node.py` | Ring buffer, one worker thread with one turn per trigger, name cut, Whisper. Can save each turn to `debug_audio_dir`. |
 | `tts_node.py` | Turn queue, persistent Piper process per voice, resampling, `AudioPlayer` with timeouts. |
 | `g1_audio_worker.py` | Separate process for `AudioClient.PlayStream`. |
-| `robot_state_node.py` | Builds the `[ROBOT STATE]` block. |
+| `robot_state_node.py` | Builds the `[ROBOT STATE]` block, routes transcripts (LLM, spoken movement, camera questions) and wires the ROS ports. |
+| `voice_actions.py` | ROS-free state machines behind it: camera questions and approach goals (one shared LLM/VLM model lease) and walk/turn skill dispatch. Unit-tested with a fake ROS side. |
+| `latest_sample.py` | `LatestSamples`: newest battery / IMU message without decoding every one on the main executor. |
+| `conversation_history.py`, `conversation_store_node.py` | Bounded private TinyDB (JSON document) history of conversation text (topics off by default). |
+| `unitree_gpt_observation.py`, `unitree_gpt_observation_node.py` | Read-only, untrusted observations of Unitree GPT / audio-board text. |
 | `button_trigger_node.py` | Pad bitfield to actions. |
 | `assistant_mode_node.py` | Aletta vs. Unitree's GPT assistant: switches `chat_go` and publishes the mode. |
 

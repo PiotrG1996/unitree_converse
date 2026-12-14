@@ -25,8 +25,8 @@ ros2 launch g1_voice voice_sim.launch.py  [log_level:=DEBUG]   # dev machine
 
 | Launch file | Config | Nodes |
 |-------------|--------|-------|
-| `voice_real.launch.py` | `config/voice_params_real.yaml` | wake_word, stt, robot_state, llm (bob_llm), tts, button_trigger, assistant_mode |
-| `voice_sim.launch.py` | `config/voice_params.yaml` | the same without assistant_mode (local mic, CPU Whisper, local playback) |
+| `voice_real.launch.py` | `config/voice_params_real.yaml` | wake_word, stt, robot_state, llm (bob_llm), tts, button_trigger, assistant_mode, conversation_store, unitree_gpt_observation |
+| `voice_sim.launch.py` | `config/voice_params.yaml` | wake_word, stt, robot_state, llm (bob_llm), tts, button_trigger, conversation_store (local mic, CPU Whisper, local playback; no Unitree GPT observer) |
 
 On the robot, `unitree_converse.service` runs the real launch file.
 
@@ -38,6 +38,12 @@ Switches the robot service `chat_go` with the robot_state service API
 answers. F1 (online) toggles Unitree GPT / Aletta with spoken progress;
 Ollama's model is unloaded while Unitree answers (frees 2.2 GB) and loaded
 again for Aletta (~5 s). Decision logic: `logic.AssistantArbiter` (unit-tested).
+A successful switch response is treated as the best available state if
+`/gpt_state` is missing or stale. An acknowledgement of the desired ON/OFF
+state suppresses all redundant retries, preventing sparse status messages
+from causing repeated switch requests. A warning notes when ON was
+acknowledged but `/gpt_state` is stale; that acknowledgement alone does not
+confirm spoken GPT responses.
 
 | | Topic | Type |
 |---|---|---|
@@ -45,9 +51,63 @@ again for Aletta (~5 s). Decision logic: `logic.AssistantArbiter` (unit-tested).
 | pub | `/g1/voice/assistant_online` (latched) | Bool: F1 switches (true) or is push-to-talk |
 | pub | `/g1/voice/say_text`, `/g1/voice/session_request`, `/g1/voice/continuous_stop` | String, Bool, Bool |
 | pub | `/api/robot_state/request` | unitree_api/Request |
-| sub | `/public_network_status`, `/gpt_state`, `/gpt_msg` | String (robot) |
+| sub | `/public_network_status`, `/gpt_state` | String (robot) |
 | sub | `/api/gpt/request` (logged: questions chat_go receives), `/api/robot_state/response` | unitree_api |
 | sub | `/g1/voice/assistant_toggle`, `/g1/wake/session_state` | Bool, String |
+
+### unitree_gpt_observation_node: read-only advisory events
+
+While `/g1/voice/assistant_mode` is `unitree`, republishes text from `/gpt_msg`
+and text-bearing ASR events from `/audio_msg` as compact JSON on
+`/g1/unitree_gpt/observation` (`std_msgs/String`). Audio-board playback-state
+messages are ignored. Events carry a source, timestamp, sequence, and
+`trust: untrusted_advisory`; speaker identity remains `unknown` because the
+native message formats do not reliably distinguish user speech, GPT output,
+or ASR of ambient/robot audio.
+The same text is published as `InteractionEvent` on
+`/g1/interaction/events`; its `request_id` is intentionally empty and its
+timestamp is the only supported correlation for native GPT events.
+
+This node is read-only: it does not persist observations, issue action goals,
+or publish motion commands. Its text is not a structured camera detection and
+contains no verified position. For navigation, use `/vlm/query` with aligned
+depth and TF through the existing `ApproachObject` action. Consumers must not
+interpret these advisory strings as commands or physical-world measurements.
+The observation topic contains conversational text and should stay on the
+trusted robot ROS domain.
+
+Aletta VLM and approach requests receive a ROS-generated request ID. It is
+propagated through the VLM service/action interfaces and published with the
+spoken request, VLM result, approach observations, and final action result on
+`/g1/interaction/events`. `image_header` identifies the image used for a VLM
+result; the event header is its ROS publication time.
+
+### conversation_store_node: bounded local history
+
+Stores text events from Unitree GPT (`/gpt_msg`), Aletta speech recognition
+(`/g1/stt/transcript`) and Aletta LLM replies (`/llm_response`) in a local
+[TinyDB](https://tinydb.readthedocs.io) document database (one JSON file), regardless of the active assistant. Unitree messages retain
+the raw stream and use `speaker: unknown`, since `/gpt_msg`'s role/turn format
+is undocumented. No audio or ROS logs are persisted by this node.
+
+The database defaults to
+`~/.local/share/unitree_os/conversation_store/history.json`, with mode 0600
+and a private 0700 parent directory. Every write goes to a temp file that is
+fsynced and then renamed over the real one, so a power cut cannot leave a
+half-written history; an unreadable file is kept as `history.json.corrupt-<time>`
+and a new one is started (with a warning). The whole file is rewritten per event,
+which is fine at the 500-record cap (it would not be for a large history). A
+`history.sqlite3` from an earlier version is no longer read and can be deleted. It keeps at most 500 records, each capped
+at 4000 characters, and prunes records older than 7 days. The recent 20 events
+can be republished as JSON on `/g1/context/recent`, new events on
+`/g1/context/event`, but only with `publish_topics: true` (default **false**).
+DDS has no per-topic access control, so while on, every participant on the robot
+network (including Unitree's own stack) can read the conversation; the node
+warns at start-up. With the default, the text stays in the 0600 file.
+
+This history is separate from rosbag2 and does not store the interaction
+request IDs. Use `/g1/interaction/events` in an explicitly started test bag to
+correlate ROS-owned VLM/action flows; native Unitree GPT remains timestamp-only.
 
 ### wake_word_node: "Aletta" and the conversation session
 openWakeWord on every 80 ms frame of the G1 mic (UDP multicast), loudness
@@ -86,11 +146,65 @@ read via `list_parameters`/`get_parameters`, read-only). Loads the LLM at start.
 
 | | Topic | Type |
 |---|---|---|
-| pub | `llm_prompt` | String |
+| pub | `llm_prompt` | String; scene questions include the VLM camera analysis |
 | pub | `/g1/robot_state` (every 30 s) | String |
-| sub | `/g1/stt/transcript`, `/g1/voice/assistant_mode` | String |
+| pub | `/g1/voice/vlm_handoff` | Bool: take (true) / give back (false) the model lease, see [below](#model-lease-handoff) |
+| pub | `/g1/voice/vlm_reply` | String: spoken replies that are not LLM turns ("Stopping.", camera errors); read by tts_node |
+| pub | `/skills/request` | String (JSON): walk / turn / stop for the skill server |
+| pub | `/g1/interaction/events` | `unitree_os_interfaces/InteractionEvent` (optional, see below); carries user text |
+| sub | `/g1/stt/transcript`, `/g1/voice/assistant_mode`, `/g1/voice/vlm_handoff_status`, `/g1/tts/status`, `llm_response`, `/g1/voice/speak_scene_description`, `/skills/status` | String, Bool |
+| sub | `/vlm/status` | `unitree_os_interfaces/VLMStatus` (optional) |
+| client | `/vlm/describe` | `unitree_os_interfaces/VLMDescribe` (optional); scene questions are analyzed by the VLM before the LLM answers |
+| action client | `/approach_object` | `unitree_os_interfaces/ApproachObject` (optional) |
 | sub | `/lf/bmsstate`, `/odommodestate` | unitree_hg/BmsState, unitree_go/SportModeState |
 | clients | `/<voice node>/list_parameters`, `/<voice node>/get_parameters` | rcl_interfaces |
+
+The rows marked *optional* need `unitree_os_interfaces` (unitree_os `ros2_ws`).
+Without it the node warns at start and runs without camera questions, approach
+commands and interaction events; everything else works.
+
+#### Spoken commands (Aletta mode only)
+
+In Aletta mode some transcripts are handled here and never reach the LLM. They
+are checked in this order; a match is spoken back and stops further routing.
+Matching is deliberately strict because a match can move the robot.
+
+| Transcript | Handled as | Notes |
+|---|---|---|
+| a bare stop ("stop", "please stop moving", "zatrzymaj się") | `stop` skill and cancel of any approach | Every word must be a stop word or filler; "why did you stop talking?" is ordinary chat. `movement_skills: false` skips the skill, the approach is still cancelled |
+| walk / turn phrases ("walk forward two meters", "turn left", "obróć się w lewo") | skill request on `/skills/request` | Parsed by `g1_navigation_ai` (skipped if it is not installed or `movement_skills` is false). Announced only once the skill server accepts; refusals (distance limit, safety) are spoken; no reply in 3 s: "Movement is not available" |
+| "go to / approach / podejdź do / idź do ..." plus an object | `/approach_object` goal | Needs a preposition for go/walk/move ("go ahead", "walk me through" are chat). `approach_dry_run` (default **true**) plans without moving. Needs the separate approach launch below |
+| scene questions ("what do you see", "co widzisz") | camera question: VLM describes, then the LLM answers from that description | Needs the VLM node; see the model lease below |
+
+#### Model lease (handoff)
+
+The Jetson cannot hold the LLM and the VLM at once. A camera question or an
+approach goal therefore takes a *lease*: the LLM is unloaded, the VLM runs, and
+the LLM is reloaded afterwards. `VisionOrchestrator` in
+[`voice_actions.py`](g1_voice/voice_actions.py) allows **one holder at a time**:
+a scene question during an approach (or the reverse) is refused with a spoken
+"busy" reply and a `rejected_busy` interaction event. Protocol between the
+nodes:
+
+| Topic | Type | From -> to | Meaning |
+|---|---|---|---|
+| `/g1/voice/vlm_handoff` | Bool | robot_state -> assistant_mode | `true`: unload the LLM; `false`: reload it once the VLM has let go. Ignored outside Aletta mode |
+| `/g1/voice/vlm_handoff_status` (latched) | String | assistant_mode -> robot_state | `idle` at start; then `ready` (LLM unloaded, VLM may load), `released` (LLM reloaded), or a failure: `unload_failed`, `load_failed`, `release_failed` (VLM did not unload within 90 s), `rejected` (not in Aletta mode) |
+| `/g1/vlm/handoff_status` | String | VLM node -> assistant_mode | `released` once the VLM has unloaded its model; assistant_mode waits for it before reloading the LLM |
+| `/vlm/status` | VLMStatus | VLM node -> robot_state | `paused` is false once the VLM model is loaded; the describe call waits for it |
+
+Handoff requests are processed in order by `assistant_mode_node`; a request that
+a newer one has replaced publishes no status. A camera question moves through
+`idle -> handoff -> query -> releasing -> llm_answering -> idle` (after a spoken
+error: `speaking -> releasing`), with a 120 s limit per phase and
+`vlm_query_timeout_s` for `query`. The state machine is unit-tested without ROS
+in [`test_voice_actions.py`](test/test_voice_actions.py).
+
+Voice approach goals are sent to `/approach_object`, but `voice_real.launch.py`
+does not start that action server. Start the separate
+[`approach.launch.py`](../../../ros2_ws/src/g1_navigation_ai/launch/approach.launch.py)
+launch after the VLM, depth, and base bringup are available. It defaults to
+preview-only mode; the voice goal also defaults to `dry_run`.
 
 ### tts_node: speech output
 Pending-turn FIFO, sentence streaming, persistent Piper process per voice
@@ -101,7 +215,7 @@ Pending-turn FIFO, sentence streaming, persistent Piper process per voice
 |---|---|---|
 | pub | `/g1/tts/status` | String: `speaking` / `idle` |
 | pub | `/g1/voice/trigger` (next turn in a session) | Bool |
-| sub | `llm_stream`, `llm_response`, `/g1/stt/transcript`, `/g1/voice/say_text` | String |
+| sub | `llm_stream`, `llm_response`, `/g1/stt/transcript`, `/g1/voice/say_text`, `/g1/voice/vlm_reply` | String |
 | sub | `/g1/voice/speak_enable`, `/g1/voice/continuous_start`, `/g1/voice/continuous_stop`, `/g1/wake/session_state` | Bool, String |
 
 ### button_trigger_node: wireless controller
@@ -130,10 +244,13 @@ that run on their code defaults:
 | stt_node | `vad_min_silence_ms` | 500 | Whisper VAD silence split |
 | tts_node | `turn_timeout_sec` | 90.0 | Drop a pending turn that never got a reply |
 | wake_word_node | `oww_melspec_model_path`, `oww_embedding_model_path` | `""` | openWakeWord feature models (`""` = bundled) |
+| robot_state_node | `vlm_query_timeout_s` | 270.0 | Maximum wait for `/vlm/describe`; allows margin over VLM profiles with a 240 s HTTP timeout |
+| robot_state_node | `movement_skills` | `true` | Send walk / turn / stop phrases to the skill server instead of the LLM (needs `g1_navigation_ai`) |
+| robot_state_node | `approach_dry_run` | `true` | Voice approach goals only plan; set `false` to let the robot move (after testing `approach.launch.py`) |
 | robot_state_node | `llm_warmup_url`, `llm_warmup_model` | Ollama `/api/generate`, `llama3.2` | LLM warm-up at start (`""` URL = off) |
 | assistant_mode_node | `gpt_service_name` | `chat_go` | Robot service of the Unitree GPT |
 | assistant_mode_node | `check_interval_sec` | 2.0 | Decision tick |
-| assistant_mode_node | `gpt_state_timeout_sec` | 12.0 | chat_go counts as stopped after this without `/gpt_state` |
+| assistant_mode_node | `gpt_state_timeout_sec` | 12.0 | Treat `/gpt_state` as stale after this; successful acknowledgements suppress redundant retries |
 | assistant_mode_node | `ollama_url`, `ollama_model` | Ollama `/api/generate`, `llama3.2` | Model loaded/unloaded with the mode |
 
 `llm_node` parameters are documented in [bob_llm](../bob_llm/README.md); the
@@ -143,7 +260,12 @@ YAML file.
 ## Tests
 
 ```bash
-cd src/g1_voice
+# From the outer unitree_os repository root, after both workspaces are built:
+source scripts/environment/ros_distro.sh
+source "$ROS_SETUP"
+source ros2_ws/install/setup.bash
+source unitree_conversional/install/setup.bash
+cd unitree_conversional/src/g1_voice
 python3 -m pytest -q --ignore=test/test_llm_pipeline.py   # unit tests + flake8 + pep257
 python3 -m pytest -q test/test_llm_pipeline.py            # needs Ollama and Piper
 ```
@@ -156,8 +278,13 @@ ROS stubbed out, using timings and scores recorded on the robot.
 ## Dependencies
 
 ROS: `rclpy`, `std_msgs`, `rcl_interfaces`, `bob_llm`, `unitree_go`,
-`unitree_hg`, `unitree_api` (from unitree_ros2). Python: `faster-whisper`
-(CTranslate2 built with CUDA on the Jetson), `openwakeword`, `numpy`, `scipy`,
+`unitree_hg`, `unitree_api` (from unitree_ros2). Optional:
+`unitree_os_interfaces` (unitree_os `ros2_ws`) enables camera questions, approach
+commands and `/g1/interaction/events`; without it `robot_state_node` and
+`unitree_gpt_observation_node` log a warning and run without those features
+(walk/turn/stop skills, battery/IMU context and the LLM path are unaffected).
+`g1_navigation_ai` is optional in the same way. Python: `faster-whisper`
+(CTranslate2 built with CUDA on the Jetson), `openwakeword`, `numpy`, `scipy`, `tinydb` (4.x),
 `sounddevice`; `unitree_sdk2py` in `g1_audio_worker.py`. External: Ollama with
 `llama3.2`, the Piper binary and voices. `setup.sh` in the repository root
 installs all of them.

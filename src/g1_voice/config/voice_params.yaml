@@ -11,6 +11,28 @@
     max_history_length: 6
     stream: true
 
+/robot_state_node:
+  ros__parameters:
+    # Spoken movement and camera questions (Aletta mode only; they bypass the LLM).
+    movement_skills: true        # walk / turn / stop phrases -> /skills/request (needs
+                                 # g1_navigation_ai; the skill server decides whether the
+                                 # robot may move). false: such phrases go to the LLM
+    approach_dry_run: true       # "go to the chair" sends /approach_object goals with
+                                 # dry_run set: plans only, the robot does not move.
+                                 # Set false only after testing approach.launch.py
+    vlm_query_timeout_s: 270.0   # longest wait for /vlm/describe
+    llm_warmup_url: "http://localhost:11434/api/generate"   # "" = no LLM warm-up at start
+    llm_warmup_model: "llama3.2"
+
+/conversation_store_node:
+  ros__parameters:
+    database_path: "~/.local/share/unitree_os/conversation_store/history.json"
+    max_records: 500
+    retention_days: 7
+    max_content_chars: 4000
+    recent_limit: 20
+    publish_topics: false   # true: /g1/context/event and /recent carry conversation text on DDS
+
 /stt_node:
   ros__parameters:
     use_udp_mic: false        # sounddevice default input

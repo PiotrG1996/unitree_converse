@@ -127,6 +127,28 @@
     online_stable_sec: 10.0   # auto: robot online this long before handing over
     network_timeout_sec: 30.0 # auto: no /public_network_status this long = offline
 
+/robot_state_node:
+  ros__parameters:
+    # Spoken movement and camera questions (Aletta mode only; they bypass the LLM).
+    movement_skills: true        # walk / turn / stop phrases -> /skills/request (needs
+                                 # g1_navigation_ai; the skill server decides whether the
+                                 # robot may move). false: such phrases go to the LLM
+    approach_dry_run: true       # "go to the chair" sends /approach_object goals with
+                                 # dry_run set: plans only, the robot does not move.
+                                 # Set false only after testing approach.launch.py
+    vlm_query_timeout_s: 270.0   # longest wait for /vlm/describe
+    llm_warmup_url: "http://localhost:11434/api/generate"   # "" = no LLM warm-up at start
+    llm_warmup_model: "llama3.2"
+
+/conversation_store_node:
+  ros__parameters:
+    database_path: "~/.local/share/unitree_os/conversation_store/history.json"
+    max_records: 500
+    retention_days: 7
+    max_content_chars: 4000
+    recent_limit: 20
+    publish_topics: false   # true: /g1/context/event and /recent carry conversation text on DDS
+
 /button_trigger_node:
   ros__parameters:
     custom_say_text: "Hello! I am Aletta, a humanoid robot assistant at Poznan University of Technology. I am here to support researchers, students, and academic staff in their daily activities. I can assist with research-related tasks, provide information, answer questions, and help you explore new ideas in science and technology. Whether you are conducting research, working on a project, or simply curious about robotics and artificial intelligence, I am happy to help. My goal is to make your work easier, support scientific collaboration, and contribute to an innovative research environment. Welcome to Poznan University of Technology! How can I assist you today?"
