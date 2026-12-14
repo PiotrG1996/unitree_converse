@@ -30,6 +30,7 @@ setup(
             'robot_state_node = g1_voice.robot_state_node:main',
             'assistant_mode_node = g1_voice.assistant_mode_node:main',
             'conversation_store_node = g1_voice.conversation_store_node:main',
+            'unitree_gpt_observation_node = g1_voice.unitree_gpt_observation_node:main',
         ],
     },
 )

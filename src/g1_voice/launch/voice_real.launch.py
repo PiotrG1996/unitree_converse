@@ -17,6 +17,7 @@ NODES = [
     ('g1_voice', 'button_trigger_node'),
     ('g1_voice', 'assistant_mode_node'),
     ('g1_voice', 'conversation_store_node'),
+    ('g1_voice', 'unitree_gpt_observation_node'),
 ]
 
 
