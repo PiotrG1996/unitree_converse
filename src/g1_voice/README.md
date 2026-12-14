@@ -209,7 +209,13 @@ preview-only mode; the voice goal also defaults to `dry_run`.
 ### tts_node: speech output
 Pending-turn FIFO, sentence streaming, persistent Piper process per voice
 (`en_US-lessac-medium`, `pl_PL-gosia-medium`), playback through
-`g1_audio_worker.py` (separate process for Unitree AudioHub `PlayStream`).
+`g1_audio_worker.py` (separate process for Unitree AudioHub `PlayStream`). A whole reply is one
+AudioHub stream, each sentence one `PlayStream` call (call boundaries are audible
+breaks; the old 1 s chunks made speech stutter), kept up to 1.5 s ahead of the speaker; it is stopped only after
+the queued audio has played out (end of the reply, or nothing more arrived in
+time), and only then is `/g1/tts/status` set to `idle`. Earlier each sentence
+was its own stream, stopped the instant our clock said it was over, which cut
+off sentence endings and made speech pause every few seconds.
 
 | | Topic | Type |
 |---|---|---|

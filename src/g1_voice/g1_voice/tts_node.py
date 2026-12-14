@@ -10,7 +10,9 @@ Text-to-speech node: speaks LLM replies with Piper on the G1 speaker.
 * /g1/voice/say_text speaks exact text (SELECT button); /g1/voice/speak_enable
   mutes/unmutes (F3).
 * /g1/tts/status is ``speaking`` while audio plays and ``idle`` once the
-  queue is drained.
+  queue is drained and the speaker has played it out.
+* A whole reply is one speaker stream (g1_audio_worker.py): sentences follow
+  each other without the stream being stopped and restarted in between.
 
 Synthesis and playback run in separate threads, so the next sentence is
 synthesized while the current one plays; the first piece of a reply may end
@@ -79,9 +81,12 @@ class AudioPlayer:
     """
     Plays 16 kHz s16le PCM through the g1_audio_worker subprocess.
 
-    Owned by the playback thread only. Any failure or timeout kills the worker
-    so the pipe protocol can never desync; the next play() starts a fresh
-    one. A worker without unitree_sdk2py (dev machine) falls back to aplay.
+    Owned by the playback thread only. play() appends to one speaker stream
+    and returns once the audio is sent (the worker keeps ~1.5 s queued ahead
+    of the speaker); end() returns once it has played out and stops the
+    stream. Any failure or timeout kills the worker so the pipe protocol can
+    never desync; the next play() starts a fresh one. A worker without
+    unitree_sdk2py (dev machine) falls back to aplay, which blocks instead.
     """
 
     def __init__(self, interface, logger):
@@ -89,6 +94,8 @@ class AudioPlayer:
         self.logger = logger
         self.proc = None
         self.native = False
+        self.stream_open = False
+        self._play_end = 0.0   # estimate: when the audio sent so far finishes playing
 
     def _readline(self, timeout):
         ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
@@ -122,11 +129,27 @@ class AudioPlayer:
             subprocess.run(['aplay', '-q', '-f', 'S16_LE', '-r', str(PLAYBACK_RATE),
                             '-c', '1', '-'], input=pcm, timeout=60, check=False)
             return
-        timeout = 15.0 + 2.0 * len(pcm) / (2.0 * PLAYBACK_RATE)
+        self.stream_open = True
+        start = time.monotonic()
+        self._command({'command': 'play', 'length': len(pcm)}, pcm,
+                      timeout=15.0 + 2.0 * len(pcm) / (2.0 * PLAYBACK_RATE))
+        self._play_end = max(self._play_end, start) + len(pcm) / (2.0 * PLAYBACK_RATE)
+
+    def seconds_queued(self):
+        """Roughly how much sent audio the speaker still has to play."""
+        return max(0.0, self._play_end - time.monotonic()) if self.stream_open else 0.0
+
+    def end(self):
+        """Block until the open stream has played out, then stop it (no-op if none)."""
+        if not self.stream_open:
+            return
+        self.stream_open = False
+        self._command({'command': 'end'}, b'', timeout=15.0)
+
+    def _command(self, message, payload, timeout):
         try:
-            self.proc.stdin.write((json.dumps(
-                {'command': 'play', 'length': len(pcm)}) + '\n').encode())
-            self.proc.stdin.write(pcm)
+            self.proc.stdin.write((json.dumps(message) + '\n').encode())
+            self.proc.stdin.write(payload)
             self.proc.stdin.flush()
             reply = self._readline(timeout)
         except (OSError, ValueError) as exc:
@@ -137,6 +160,7 @@ class AudioPlayer:
                 (reply or {}).get('error', 'timeout')))
 
     def close(self):
+        self.stream_open = False
         if self.proc is not None:
             try:
                 self.proc.kill()
@@ -417,13 +441,14 @@ class TTSNode(Node):
         """PCM -> G1 speaker; owns the AudioPlayer."""
         try:
             self._player.play(b'\x00\x00' * 1600)  # start the worker: 0.1 s silence
+            self._player.end()
             self.get_logger().info('Audio output ready')
         except Exception as exc:  # noqa: BLE001 - first real reply will retry
             self.get_logger().warn('Audio warm-up failed: {}'.format(exc))
         failed = False  # playback failed: skip the rest of this reply
         timing_turn = None
         while rclpy.ok():
-            item = self._audio.get()
+            item = self._next_audio()
             if isinstance(item, _FirstAudio):
                 timing_turn = item.turn
             elif item is _TURN_END:
@@ -434,23 +459,57 @@ class TTSNode(Node):
                 if timing_turn is not None:
                     self._log_reply_timing(timing_turn)
                     timing_turn = None
-                start = time.monotonic()
                 try:
-                    self._player.play(pcm)
+                    self._player.play(pcm)   # returns once sent, ahead of the speaker
                     self.get_logger().info('Spoke [{}] {:.2f}s (synth {:.2f}s): "{}"'.format(
-                        language, time.monotonic() - start, synth_time, text))
+                        language, len(pcm) / (2.0 * PLAYBACK_RATE), synth_time, text))
                 except Exception as exc:  # noqa: BLE001 - keep the loop alive
                     self.get_logger().error(
                         'Playback failed, skipping the rest of this reply: {}'.format(exc))
                     failed = True
+            # One speaker stream per reply: it is closed (played out) at the end
+            # of a turn, before the next listening turn is triggered.
+            if item is _TURN_END:
+                self._finish_playback()
             self._item_done(item is _TURN_END)
+
+    # Close an open stream this long before the speaker would run out of audio.
+    _CLOSE_MARGIN_SEC = 0.3
+
+    def _next_audio(self):
+        """
+        Next item for the player; closes the speaker stream when it runs dry.
+
+        While a stream is open, a sentence that arrives before the queued audio
+        has played (the LLM is still streaming) continues the same stream.
+        Only when nothing comes in time is the stream played out and stopped,
+        and ``idle`` reported if nothing else is pending.
+        """
+        while True:
+            if not self._player.stream_open:
+                return self._audio.get()
+            wait = max(0.05, self._player.seconds_queued() - self._CLOSE_MARGIN_SEC)
+            try:
+                return self._audio.get(timeout=wait)
+            except queue.Empty:
+                self._finish_playback()
+
+    def _finish_playback(self):
+        try:
+            self._player.end()
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            self.get_logger().error('Ending playback failed: {}'.format(exc))
+        with self._pending_lock:
+            drained = self._pending <= 0
+        if drained:
+            self._set_speaking(False)
 
     def _item_done(self, turn_end):
         with self._pending_lock:
             self._pending -= 1
             drained = self._pending <= 0
-        if drained:
-            self._set_speaking(False)
+        if drained and not self._player.stream_open:
+            self._set_speaking(False)   # else when the stream is played out
         if turn_end and self.continuous_mode:
             self.trigger_pub.publish(Bool(data=True))
 

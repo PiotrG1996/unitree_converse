@@ -146,3 +146,73 @@ class TurnRoutingTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FakePlayer:
+    def __init__(self, queued=0.0):
+        self.stream_open = False
+        self.queued = queued
+        self.ended = 0
+
+    def seconds_queued(self):
+        return self.queued
+
+    def end(self):
+        self.ended += 1
+        self.stream_open = False
+
+
+class PlaybackStreamTest(unittest.TestCase):
+    """The speaker stream stays open across sentences and closes before idle."""
+
+    def make(self):
+        t = types.SimpleNamespace()
+        t._audio = queue.Queue()
+        t._pending = 0
+        t._pending_lock = threading.Lock()
+        t._player = FakePlayer()
+        t.continuous_mode = True
+        t.statuses, t.triggers = [], []
+        t._speaking = True
+        t._CLOSE_MARGIN_SEC = tts_node.TTSNode._CLOSE_MARGIN_SEC
+        t.status_pub = types.SimpleNamespace(
+            publish=lambda msg: t.statuses.append(msg.data))
+        t.trigger_pub = types.SimpleNamespace(
+            publish=lambda msg: t.triggers.append(msg.data))
+        t.get_logger = lambda: types.SimpleNamespace(error=lambda msg: None)
+        for name in ('_next_audio', '_finish_playback', '_item_done', '_set_speaking'):
+            setattr(t, name, getattr(tts_node.TTSNode, name).__get__(t))
+        return t
+
+    def test_next_sentence_arriving_in_time_continues_the_stream(self):
+        t = self.make()
+        t._player.stream_open, t._player.queued = True, 1.5
+        t._audio.put('next sentence')
+        self.assertEqual(t._next_audio(), 'next sentence')
+        self.assertEqual(t._player.ended, 0)
+
+    def test_stream_is_closed_when_nothing_comes_before_it_runs_dry(self):
+        t = self.make()
+        t._player.stream_open, t._player.queued = True, 0.0
+        threading.Timer(0.2, lambda: t._audio.put('later')).start()
+        self.assertEqual(t._next_audio(), 'later')
+        self.assertEqual(t._player.ended, 1)
+        self.assertEqual(t.statuses, ['idle'])   # nothing pending: idle after play-out
+
+    def test_idle_waits_for_the_open_stream(self):
+        t = self.make()
+        t._pending = 1
+        t._player.stream_open = True
+        t._item_done(False)
+        self.assertEqual(t.statuses, [])         # speaker still playing
+        t._finish_playback()
+        self.assertEqual(t.statuses, ['idle'])
+
+    def test_turn_end_plays_out_before_the_next_listening_turn(self):
+        t = self.make()
+        t._pending = 1
+        t._player.stream_open = True
+        t._finish_playback()                     # what _play_worker does on _TURN_END
+        t._item_done(True)
+        self.assertEqual(t._player.ended, 1)
+        self.assertEqual(t.triggers, [True])
