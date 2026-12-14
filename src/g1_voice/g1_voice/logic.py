@@ -861,35 +861,30 @@ class Session:
 # check that can be called at node init to decide whether to force CPU
 # fallback paths or raise a warning.
 
-try:
-    import torch
-    _HAS_TORCH = True
-except ImportError:
-    _HAS_TORCH = False
-
-
-def check_gpu_pressure(free_gb_threshold=3.0):
+def check_gpu_pressure(free_gb_threshold=3.0, meminfo_path='/proc/meminfo'):
     """
     Return (is_pressure, free_gb, total_gb).
 
-    If CUDA is available but free VRAM < threshold GB, we consider this
-    "pressure" and recommend CPU-only mode for voice components.
+    On Jetson the GPU shares system RAM, so free GPU memory is MemAvailable.
+    Read it from /proc/meminfo: asking torch (torch.cuda.mem_get_info) would
+    create a CUDA context costing ~2-3 GB of RAM in the calling process.
 
-    Returns (False, total, total) if torch or CUDA is unavailable.
+    Returns (False, 0.0, 0.0) if /proc/meminfo cannot be read.
     """
-    if not _HAS_TORCH:
+    fields = {}
+    try:
+        with open(meminfo_path) as f:
+            for line in f:
+                key, _, rest = line.partition(':')
+                fields[key] = int(rest.split()[0])  # kB
+    except (OSError, ValueError, IndexError):
         return False, 0.0, 0.0
-    if not torch.cuda.is_available():
+    if 'MemAvailable' not in fields or 'MemTotal' not in fields:
         return False, 0.0, 0.0
 
-    free, total = torch.cuda.mem_get_info()
-    free_gb = free / (1024 ** 3)
-    total_gb = total / (1024 ** 3)
-
-    if free_gb < free_gb_threshold:
-        return True, free_gb, total_gb
-
-    return False, free_gb, total_gb
+    free_gb = fields['MemAvailable'] / (1024 ** 2)
+    total_gb = fields['MemTotal'] / (1024 ** 2)
+    return free_gb < free_gb_threshold, free_gb, total_gb
 
 
 def log_gpu_pressure(node_name, free_gb, total_gb):
