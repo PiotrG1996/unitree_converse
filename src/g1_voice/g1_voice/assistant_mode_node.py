@@ -71,6 +71,12 @@ class AssistantModeNode(Node):
         self._missing_heartbeat_warned = False
         self._mode = None
         self._chat_state = None
+        self._vlm_handoff_active = False
+        self._vlm_released = threading.Event()
+        # Handoff requests are completed one at a time, in order; a request that
+        # a newer one has superseded does not publish a stale status.
+        self._vlm_handoff_lock = threading.Lock()
+        self._vlm_handoff_generation = 0
 
         best = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -87,6 +93,11 @@ class AssistantModeNode(Node):
         self._announce_ready = False
         self.request_pub = self.create_publisher(Request, '/api/robot_state/request', 10)
         self.create_subscription(Response, '/api/robot_state/response', self._on_response, best)
+        self.vlm_handoff_status_pub = self.create_publisher(
+            String, '/g1/voice/vlm_handoff_status', latched)
+        self.vlm_handoff_status_pub.publish(String(data='idle'))
+        self.create_subscription(Bool, '/g1/voice/vlm_handoff', self._on_vlm_handoff, 10)
+        self.create_subscription(String, '/g1/vlm/handoff_status', self._on_vlm_released, 10)
         self.create_subscription(String, '/public_network_status', self._on_network, best)
         self.create_subscription(String, '/gpt_state', self._on_gpt, best)
         self.create_subscription(String, '/g1/wake/session_state', self._on_session, 10)
@@ -204,6 +215,49 @@ class AssistantModeNode(Node):
             self.get_logger().info('Unitree assistant ({}) switched {}'.format(
                 self.service, 'ON' if wanted else 'OFF'))
 
+    def _on_vlm_handoff(self, msg):
+        active = bool(msg.data)
+        if active == self._vlm_handoff_active:
+            return
+        if active and self._mode != 'aletta':
+            self.vlm_handoff_status_pub.publish(String(data='rejected'))
+            self.get_logger().warn('Ignoring VLM handoff outside Aletta mode')
+            return
+        if not active:
+            self._vlm_released.clear()
+        self._vlm_handoff_active = active
+        self._vlm_handoff_generation += 1
+        threading.Thread(
+            target=self._complete_vlm_handoff,
+            args=(active, self._vlm_handoff_generation), daemon=True).start()
+
+    def _on_vlm_released(self, msg):
+        if msg.data == 'released':
+            self._vlm_released.set()
+
+    def _complete_vlm_handoff(self, active, generation):
+        with self._vlm_handoff_lock:
+            if generation != self._vlm_handoff_generation:
+                return  # superseded before it started: nothing to load or unload
+            self._complete_vlm_handoff_locked(active, generation)
+
+    def _complete_vlm_handoff_locked(self, active, generation):
+        if active:
+            loaded = self._set_llm_loaded(False)
+            status = 'ready' if loaded and self._mode == 'aletta' else 'unload_failed'
+        else:
+            if self._mode == 'aletta':
+                if self._vlm_released.wait(timeout=90.0):
+                    loaded = self._set_llm_loaded(True)
+                    status = 'released' if loaded else 'load_failed'
+                else:
+                    self.get_logger().error('Timed out waiting for VLM to unload')
+                    status = 'release_failed'
+            else:
+                status = 'released'
+        if generation == self._vlm_handoff_generation:
+            self.vlm_handoff_status_pub.publish(String(data=status))
+
     # ----------------------------------------------------------------- logic
     def _tick(self):
         mode = self.arbiter.mode()
@@ -260,11 +314,14 @@ class AssistantModeNode(Node):
             self.get_logger().info('LLM {} {} in {:.1f}s'.format(
                 self.ollama_model, 'loaded' if loaded else 'unloaded (Jetson memory freed)',
                 time.monotonic() - start))
+            success = True
         except Exception as exc:  # noqa: BLE001 - only memory/speed, not function
             self.get_logger().warn('LLM {} failed: {}'.format(
                 'load' if loaded else 'unload', exc))
+            success = False
         if loaded:
             self._aletta_ready()  # Ollama also loads on demand if this failed
+        return success
 
     def _switch(self, on):
         req = Request()

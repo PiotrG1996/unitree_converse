@@ -47,8 +47,9 @@ class FakeTTS:
         self._pending_lock = threading.Lock()
         self.turn_timeout = 90.0
         self.first_clause_words = 0  # plain sentence splitting unless a test sets it
+        self.continuous_mode = True
         for name in ('_on_transcript', '_on_stream', '_on_response', '_on_say',
-                     '_enqueue_text', '_put', '_split', '_emit'):
+                     '_on_vlm_reply', '_enqueue_text', '_put', '_split', '_emit'):
             setattr(self, name, getattr(tts_node.TTSNode, name).__get__(self))
         self._guess_language = tts_node.TTSNode._guess_language
 
@@ -115,6 +116,11 @@ class TurnRoutingTest(unittest.TestCase):
         t = self.tts
         t._on_say(Msg('Hello! I am Aletta.'))
         self.assertEqual(t.drain(), [('en', 'Hello!'), ('en', 'I am Aletta.')])
+
+    def test_vlm_reply_is_spoken_and_ends_the_aletta_turn(self):
+        t = self.tts
+        t._on_vlm_reply(Msg('[USER_LANGUAGE:pl]\nWidzę krzesło.'))
+        self.assertEqual(t.drain(), [('pl', 'Widzę krzesło.'), 'END'])
 
     def test_first_audio_marker_once_per_turn(self):
         t = self.tts

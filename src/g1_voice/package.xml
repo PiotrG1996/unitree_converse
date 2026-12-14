@@ -21,6 +21,9 @@
   <depend>unitree_go</depend>
   <depend>unitree_hg</depend>
   <depend>unitree_api</depend>
+  <!-- unitree_os_interfaces (unitree_os ros2_ws) is optional: it enables camera
+       questions, approach commands and /g1/interaction/events. It is imported
+       lazily, so it is deliberately not declared here (rosdep cannot resolve it). -->
   <exec_depend>python3-numpy</exec_depend>
 
   <test_depend>ament_copyright</test_depend>

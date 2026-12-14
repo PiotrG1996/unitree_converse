@@ -267,6 +267,7 @@ class TTSNode(Node):
         self.create_subscription(String, 'llm_stream', self._on_stream, 10)
         self.create_subscription(String, 'llm_response', self._on_response, 10)
         self.create_subscription(String, '/g1/voice/say_text', self._on_say, 10)
+        self.create_subscription(String, '/g1/voice/vlm_reply', self._on_vlm_reply, 10)
         self.create_subscription(Bool, '/g1/voice/speak_enable', self._on_speak_enable, 10)
         self.create_subscription(
             Bool, '/g1/voice/continuous_start', self._on_continuous_start, 10)
@@ -346,6 +347,16 @@ class TTSNode(Node):
         marker, text = split_language(msg.data)
         if text:
             self._enqueue_text(marker or self._guess_language(text), text)
+
+    def _on_vlm_reply(self, msg):
+        language, text = split_language(msg.data)
+        if not text:
+            return
+        self._enqueue_text(language or self._guess_language(text), text)
+        # The VLM answer is not an LLM turn, but Aletta's open session should
+        # resume listening after the speaker finishes it.
+        if self.continuous_mode:
+            self._put(_TURN_END)
 
     def _enqueue_text(self, language, text, turn=None):
         sentences, rest = self._split(text)
