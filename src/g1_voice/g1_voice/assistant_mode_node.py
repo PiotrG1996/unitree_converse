@@ -90,12 +90,9 @@ class AssistantModeNode(Node):
         self.create_subscription(String, '/public_network_status', self._on_network, best)
         self.create_subscription(String, '/gpt_state', self._on_gpt, best)
         self.create_subscription(String, '/g1/wake/session_state', self._on_session, 10)
-        # What chat_go says and hears, logged in Unitree mode so the journal
-        # shows both conversations.
-        self.create_subscription(String, '/gpt_msg', self._on_gpt_msg, best)
         # chat_go's real activity: a Unitree process sends each recorded
         # question as speech (api 1018), then chat_go plays its answer as app
-        # "gpt". Logged so the journal shows when Unitree's GPT is talking.
+        # "gpt". Only request size is logged; the context store saves text locally.
         self.create_subscription(Request, '/api/gpt/request', self._on_gpt_request, best)
         self.create_timer(p('check_interval_sec', 2.0), self._tick)
         self.create_timer(5.0, self._check_gpt_heartbeat)
@@ -136,10 +133,6 @@ class AssistantModeNode(Node):
         if data.get('state') == 'finish':
             self.get_logger().info('Unitree GPT: question received ({:.1f} kB of speech)'.format(
                 data.get('totalLength', 0) / 1024.0))
-
-    def _on_gpt_msg(self, msg):
-        if self._mode == 'unitree':
-            self.get_logger().info('Unitree GPT: {}'.format(msg.data[:300]))
 
     def _on_toggle(self, msg):
         if not msg.data:

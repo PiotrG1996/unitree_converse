@@ -24,7 +24,7 @@ PIPER_DIR="$HOME/.local/piper-bin"
 echo "[1/6] Submodules and Python packages"
 git -C "$REPO" submodule update --init --recursive
 sudo apt-get install -y portaudio19-dev alsa-utils
-PKGS="faster-whisper sounddevice soundfile scipy openwakeword"
+PKGS="faster-whisper sounddevice soundfile scipy openwakeword tinydb"
 [ "$TARGET" = dev ] && PKGS="$PKGS piper-tts"
 pip3 install --user $PKGS
 

@@ -15,6 +15,7 @@ NODES = [
     ('bob_llm', 'llm_node.py'),
     ('g1_voice', 'tts_node'),
     ('g1_voice', 'button_trigger_node'),
+    ('g1_voice', 'conversation_store_node'),
 ]
 
 

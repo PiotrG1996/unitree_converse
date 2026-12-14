@@ -14,7 +14,7 @@ setup(
         (os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'tinydb>=4.7,<5'],
     zip_safe=True,
     maintainer='Piotr Gapski',
     maintainer_email='maintainer@example.com',  # TODO: public e-mail
@@ -29,6 +29,7 @@ setup(
             'button_trigger_node = g1_voice.button_trigger_node:main',
             'robot_state_node = g1_voice.robot_state_node:main',
             'assistant_mode_node = g1_voice.assistant_mode_node:main',
+            'conversation_store_node = g1_voice.conversation_store_node:main',
         ],
     },
 )
