@@ -11,7 +11,7 @@ from g1_voice.logic import (  # noqa: E402
     board_play_state, choose_transcription, echoes_prompt, filter_segments,
     format_local_time, format_parameters, gpt_state, has_speech, is_only_name, is_polish_text,
     looks_like_noise, match_parameters, name_cut, network_online, parameter_value, pick_language,
-    snap_cut_to_pause, split_complete_sentences, split_language, split_speakable,
+    needs_gpt_switch, snap_cut_to_pause, split_complete_sentences, split_language, split_speakable,
     summarize_graph, tag_language)
 
 
@@ -534,6 +534,8 @@ class AssistantArbiterTest(unittest.TestCase):
         a = self.make('auto')
         a.on_network(False)
         self.assertIsNone(a.toggle())
+
+    def test_f1_has_no_role_when_policy_off(self):
         self.assertIsNone(self.make('off').toggle())
 
     def test_going_offline_clears_f1(self):
@@ -549,6 +551,17 @@ class AssistantArbiterTest(unittest.TestCase):
     def test_bad_policy(self):
         with self.assertRaises(ValueError):
             AssistantArbiter('maybe')
+
+
+class GptSwitchDecisionTest(unittest.TestCase):
+
+    def test_ack_suppresses_retries_when_heartbeat_stays_sparse(self):
+        self.assertTrue(needs_gpt_switch(True, False, None))
+        self.assertFalse(needs_gpt_switch(True, False, True))
+        self.assertFalse(needs_gpt_switch(False, True, False))
+
+    def test_changed_desired_state_overrides_ack(self):
+        self.assertTrue(needs_gpt_switch(False, True, True))
 
 
 class NameCutTest(unittest.TestCase):

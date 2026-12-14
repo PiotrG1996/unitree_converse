@@ -739,6 +739,19 @@ class AssistantArbiter:
         return None  # undecided, or online but an Aletta session is still open
 
 
+def needs_gpt_switch(wanted, running, acknowledged):
+    """
+    Return whether chat_go needs a switch request.
+
+    A successful service response is the best available state when the robot
+    does not publish /gpt_state reliably. An acknowledgement of the same
+    desired state suppresses redundant retries; sparse or stale status is not
+    a reason to toggle a service that just accepted ON/OFF.
+    """
+    return (wanted is not None and wanted != running
+            and acknowledged != wanted)
+
+
 # --------------------------------------------------------------------------
 # Wake-word conversation session.
 # --------------------------------------------------------------------------

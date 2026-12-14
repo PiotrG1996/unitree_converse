@@ -36,7 +36,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 from unitree_api.msg import Request, Response
 
-from g1_voice.logic import AssistantArbiter, gpt_state, network_online
+from g1_voice.logic import AssistantArbiter, gpt_state, needs_gpt_switch, network_online
 
 SERVICE_SWITCH = 1001        # robot_state API: {"name": ..., "switch": 0|1}
 SWITCH_RETRY_SEC = 20.0      # a switch takes up to ~3 s; /gpt_state lags ~7 s
@@ -66,6 +66,9 @@ class AssistantModeNode(Node):
         self._pending = None       # (request id, wanted state)
         self._last_switch = -1e9
         self._last_target = None
+        self._acknowledged_gpt = None
+        self._last_gpt_switch_ack = None
+        self._missing_heartbeat_warned = False
         self._mode = None
         self._chat_state = None
 
@@ -95,6 +98,7 @@ class AssistantModeNode(Node):
         # "gpt". Logged so the journal shows when Unitree's GPT is talking.
         self.create_subscription(Request, '/api/gpt/request', self._on_gpt_request, best)
         self.create_timer(p('check_interval_sec', 2.0), self._tick)
+        self.create_timer(5.0, self._check_gpt_heartbeat)
         self.get_logger().info('Unitree GPT assistant policy: {} (service {})'.format(
             policy, self.service))
         self._tick()
@@ -110,6 +114,9 @@ class AssistantModeNode(Node):
 
     def _on_gpt(self, msg):
         state = gpt_state(msg.data)
+        if state is None:
+            return
+        self._missing_heartbeat_warned = False
         self.arbiter.on_gpt_state(state)
         chat = self.arbiter.chat_state
         if chat != self._chat_state:
@@ -198,6 +205,9 @@ class AssistantModeNode(Node):
             self.get_logger().error('Switching {} {} failed (code {}, status {})'.format(
                 self.service, 'on' if wanted else 'off', code, status))
         else:
+            self._acknowledged_gpt = wanted
+            self._last_gpt_switch_ack = time.monotonic()
+            self._missing_heartbeat_warned = False
             self.get_logger().info('Unitree assistant ({}) switched {}'.format(
                 self.service, 'ON' if wanted else 'OFF'))
 
@@ -225,7 +235,8 @@ class AssistantModeNode(Node):
             elif mode == 'aletta':
                 self._aletta_ready()  # LLM already loaded
         wanted = self.arbiter.wanted_gpt()
-        if wanted is None or wanted == self.arbiter.gpt_running():
+        if not needs_gpt_switch(wanted, self.arbiter.gpt_running(),
+                                self._acknowledged_gpt):
             return
         # Give a switch and /gpt_state time to settle before repeating it; a
         # switch the other way (Aletta took over) goes out at once.
@@ -233,6 +244,16 @@ class AssistantModeNode(Node):
                 and time.monotonic() - self._last_switch < SWITCH_RETRY_SEC):
             return
         self._switch(wanted)
+
+    def _check_gpt_heartbeat(self):
+        if (self._acknowledged_gpt is True and not self.arbiter.gpt_running()
+                and self._last_gpt_switch_ack is not None
+                and time.monotonic() - self._last_gpt_switch_ack > 15.0
+                and not self._missing_heartbeat_warned):
+            self._missing_heartbeat_warned = True
+            self.get_logger().warn(
+                'chat_go acknowledged ON, but /gpt_state is stale; '
+                'service is enabled but responsiveness is unverified')
 
     def _set_llm_loaded(self, loaded):
         """Load (keep_alive -1) or unload (keep_alive 0) the Ollama model."""
