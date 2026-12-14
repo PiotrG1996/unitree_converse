@@ -14,12 +14,22 @@ class LatestSamplesTest(unittest.TestCase):
 
     def setUp(self):
         self.context = rclpy.context.Context()
-        rclpy.init(context=self.context)
+        # As a launch file starts a node: a global rename to 'owner'.
+        rclpy.init(context=self.context,
+                   args=['prog', '--ros-args', '-r', '__node:=owner'])
         self.samples = LatestSamples('latest_sample_test', context=self.context)
 
     def tearDown(self):
         self.samples.destroy()
         rclpy.shutdown(context=self.context)
+
+    def test_keeps_its_own_name_under_a_launch_rename(self):
+        self.assertEqual(self.samples._node.get_name(), 'latest_sample_test')
+        owner = rclpy.create_node('robot_state_node', context=self.context)
+        try:
+            self.assertEqual(owner.get_name(), 'owner')
+        finally:
+            owner.destroy_node()
 
     def test_nothing_received_is_none(self):
         self.samples.add('text', String, '/latest_sample_test/none', 1)

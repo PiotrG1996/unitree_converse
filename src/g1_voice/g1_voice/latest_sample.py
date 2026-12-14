@@ -24,7 +24,10 @@ class LatestSamples:
     """Keep the newest raw message per key; decode on demand."""
 
     def __init__(self, name, context=None):
-        self._node = rclpy.create_node(name, context=context)
+        # Without use_global_arguments=False a launch file's __node:= remap
+        # (meant for the owning node) renames this node too: two nodes with
+        # one name, which breaks the parameter services of both.
+        self._node = rclpy.create_node(name, context=context, use_global_arguments=False)
         self._executor = SingleThreadedExecutor(context=context)
         self._executor.add_node(self._node)
         self._types = {}
