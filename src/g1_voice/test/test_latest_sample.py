@@ -1,4 +1,4 @@
-"""LatestSamples: newest message per topic, received in its own thread."""
+"""LatestSamples: newest message per topic, taken from DDS when read."""
 
 import time
 import unittest
@@ -45,23 +45,34 @@ class LatestSamplesTest(unittest.TestCase):
         self.samples.store('text', serialize_message(String(data='newer')))
         self.assertEqual(self.samples.latest('text').data, 'newer')
 
-    def test_receives_in_its_own_thread(self):
+    def test_reads_the_newest_message_with_nothing_spinning(self):
         topic = '/latest_sample_test/live'
-        self.samples.add('text', String, topic, 10)
-        self.samples.start()
+        self.samples.add('text', String, topic, 10)  # depth is forced to 1
         node = rclpy.create_node('latest_sample_pub', context=self.context)
         try:
             pub = node.create_publisher(String, topic, 10)
             deadline = time.monotonic() + 10.0
+            while not pub.get_subscription_count() and time.monotonic() < deadline:
+                time.sleep(0.05)  # discovery
+            self.assertEqual(pub.get_subscription_count(), 1)
             msg = None
             while msg is None and time.monotonic() < deadline:
-                pub.publish(String(data='hello'))
-                time.sleep(0.1)  # nobody spins this thread: the sampler must
+                pub.publish(String(data='first'))
+                time.sleep(0.1)
                 msg = self.samples.latest('text')
             self.assertIsNotNone(msg)
-            self.assertEqual(msg.data, 'hello')
+            # Several messages arrive between two reads: only the newest counts.
+            for i in range(20):
+                pub.publish(String(data='message %d' % i))
+            time.sleep(0.3)
+            self.assertEqual(self.samples.latest('text').data, 'message 19')
         finally:
             node.destroy_node()
+
+    def test_the_sampler_offers_no_parameter_services(self):
+        names = [n for n, _ in self.samples._node.get_service_names_and_types_by_node(
+            'latest_sample_test', '/')]
+        self.assertFalse([n for n in names if 'parameter' in n], names)
 
 
 if __name__ == '__main__':
