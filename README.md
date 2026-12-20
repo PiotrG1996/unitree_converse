@@ -355,6 +355,7 @@ Per-node topics and all parameters: [src/g1_voice/README.md](src/g1_voice/README
 | `latest_sample.py` | `LatestSamples`: newest battery / IMU message without decoding every one on the main executor. |
 | `conversation_history.py`, `conversation_store_node.py` | Bounded private TinyDB (JSON document) history of conversation text (topics off by default). |
 | `unitree_gpt_observation.py`, `unitree_gpt_observation_node.py` | Read-only, untrusted observations of Unitree GPT / audio-board text. |
+| `gpt_speech.py`, `gpt_transcriber.py`, `gpt_command_preview_node.py` | Preview only, not started by the launch file: names the command in a question to Unitree GPT on `/g1/unitree_gpt/command_preview` and never acts on it. |
 | `button_trigger_node.py` | Pad bitfield to actions. |
 | `assistant_mode_node.py` | Aletta vs. Unitree's GPT assistant: switches `chat_go` and publishes the mode. |
 
@@ -403,7 +404,9 @@ node defaults live in the source. The most important ones:
 | wake_word_node | `takeover_from_unitree` | false | Let "Aletta" interrupt the Unitree GPT while online |
 
 Environment overrides for running next to other GPU-heavy software:
-`STT_DEVICE=cpu` (CPU Whisper, explicit opt-in) and `TTS_MODE=python`. The
+`STT_DEVICE=gpu` (Whisper on the GPU, the default; `cuda` is the same) and
+`TTS_MODE=python`. `STT_DEVICE=cpu` only works with a CPU-capable CTranslate2: the
+hand-built one on the G1 is GPU-only, and `stt_node` then stops with an error. The
 `LLM_NGL` variable mentioned in the YAML comments is not read by any node;
 to keep the LLM off the GPU, configure Ollama instead.
 

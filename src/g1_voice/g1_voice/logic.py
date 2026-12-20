@@ -861,6 +861,20 @@ class Session:
 # check that can be called at node init to decide whether to force CPU
 # fallback paths or raise a warning.
 
+def whisper_device(parameter, environment=None):
+    """
+    Return the CTranslate2 device ('cuda' or 'cpu') for a node's ``device`` setting.
+
+    ``environment`` (the STT_DEVICE variable) wins over the parameter when set.
+    'gpu' and 'cuda' mean the same; anything unknown raises ValueError.
+    """
+    chosen = (environment or '').strip() or parameter
+    device = {'gpu': 'cuda', 'cuda': 'cuda', 'cpu': 'cpu'}.get(str(chosen).strip().lower())
+    if device is None:
+        raise ValueError('Whisper device must be gpu (or cuda) or cpu, not {!r}'.format(chosen))
+    return device
+
+
 def check_gpu_pressure(free_gb_threshold=3.0, meminfo_path='/proc/meminfo'):
     """
     Return (is_pressure, free_gb, total_gb).

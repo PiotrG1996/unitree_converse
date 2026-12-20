@@ -53,7 +53,7 @@ from std_msgs.msg import Bool, Float64, String
 from g1_voice.logic import (EchoGuard, Endpointer, board_play_state, choose_transcription,
                             filter_segments, has_speech, is_only_name, looks_like_noise,
                             echoes_prompt, name_cut, open_multicast_socket,
-                            snap_cut_to_pause, tag_language)
+                            snap_cut_to_pause, tag_language, whisper_device)
 
 # Vocabulary hints (Whisper initial_prompt): words people ask the robot about
 # that Whisper does not expect. On recorded G1 turns this turned "all of your
@@ -134,12 +134,12 @@ class STTNode(Node):
         # '' = float16 on CUDA, int8 on CPU; 'int8_float16' halves GPU memory.
         self.compute_type = p('compute_type', '')
         self.language = p('language', 'auto')
-        self.device = p('device', 'cuda')
-        # Allow environment variable override: STT_DEVICE=cpu
+        # 'gpu' / 'cuda' or 'cpu'; the environment variable STT_DEVICE wins.
         env_device = os.environ.get('STT_DEVICE')
-        if env_device is not None:
-            self.device = env_device
-            self.get_logger().info(f"STT device overridden by env: {self.device}")
+        self.device = whisper_device(p('device', 'cuda'), env_device)
+        if env_device:
+            self.get_logger().info('STT_DEVICE={}: Whisper runs on {}'.format(
+                env_device, self.device))
 
         # Check GPU memory pressure when using CUDA
         if self.device == 'cuda':
@@ -149,7 +149,7 @@ class STTNode(Node):
             if is_pressure:
                 self.get_logger().warn(
                     f"GPU VRAM under pressure ({free_gb:.1f}/{total_gb:.1f} GB free). "
-                    "STT will proceed but may be slow; consider CPU mode."
+                    "STT will proceed but may be slow."
                 )
         self.sample_rate = p('sample_rate', 16000)
         self.recording_duration = p('recording_duration', 10.0)
@@ -236,6 +236,11 @@ class STTNode(Node):
             self._detect(warm)
             self._transcribe(warm, 'en')
         except Exception as exc:  # noqa: BLE001 - the first turn will retry
+            if self.device == 'cpu' and 'backend' in str(exc):
+                # Every turn would fail the same way: say so now.
+                raise RuntimeError(
+                    'this CTranslate2 build cannot run Whisper on the CPU ({}); '
+                    'use STT_DEVICE=gpu'.format(exc))
             self.get_logger().warn('Whisper warm-up failed: {}'.format(exc))
         before = private_memory_mb()
         release_freed_memory()

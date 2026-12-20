@@ -160,14 +160,15 @@
 # useful when running alongside other autonomous applications (navigation,
 # perception) that occupy GPU VRAM.
 #
-#   export STT_DEVICE=cpu       # Force STT to use CPU Whisper
+#   export STT_DEVICE=gpu       # Whisper on the GPU (the default; this robot's
+#                               # CTranslate2 has no CPU support)
 #   export TTS_MODE=python      # Force TTS to use CPU Piper mode
 #   export LLM_NGL=0            # Force LLM to CPU only (llama.cpp)
 #
 # When running on Orin NX with other GPU-heavy stacks, set these before
 # launching the voice pipeline, e.g.:
 #
-#   export STT_DEVICE=cpu
+#   export STT_DEVICE=gpu
 #   export TTS_MODE=python
 #   ros2 launch g1_voice voice_real.launch.py
 #
