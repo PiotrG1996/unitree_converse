@@ -745,7 +745,7 @@ so a change can be accepted or rejected on numbers from the robot.
    next to Whisper.
 8. **Better Polish voice.** `pl_PL-gosia-medium` is intelligible but flat.
    Compare other Piper Polish voices and a newer neural TTS (an initial
-   Phonon TTS experiment exists in `~/phonon_tts`) for naturalness at <= 0.3 s per
+   Phonon TTS experiment exists in `~/archive/2026-12/phonon_tts`) for naturalness at <= 0.3 s per
    sentence.
 9. **Barge-in.** Let the user interrupt a long reply ("Aletta, stop"). The G1
    mic suppresses the robot's own speaker, which may make wake-word detection
