@@ -6,11 +6,15 @@
 # a dropped association; the rtl8852bu USB driver can also stay "connected"
 # while passing no traffic, which NM never repairs. After FAILS_PER_STEP
 # consecutive failures it escalates, one step at a time:
-#   1. nmcli device connect   (NM picks the best known network)
-#   2. try every known, autoconnect-enabled network in range, by priority
-#   3. Wi-Fi radio off/on
-#   4. reload the Wi-Fi driver module
+#   1. rescan, then bring up the best known, autoconnect-enabled network in range
+#   2. Wi-Fi radio off/on
+#   3. reload the Wi-Fi driver module
 # then waits COOLDOWN seconds and starts over. Any success resets everything.
+#
+# Not `nmcli device connect`: on NetworkManager 1.22 it fails with "A 'wireless'
+# setting is required if no AP path was given" whenever no known network is in
+# NM's scan list, which is exactly the case at boot (radio just switched on) and
+# after the network drops. Step 1 rescans first, then names the profile.
 #
 # NetworkManager only chooses by autoconnect priority when it connects; once on
 # a network it stays there even when a higher-priority one comes into range.
@@ -30,6 +34,7 @@ FAILS_PER_STEP="${FAILS_PER_STEP:-3}"
 COOLDOWN="${COOLDOWN:-120}"
 PREFER_INTERVAL="${PREFER_INTERVAL:-300}"
 PREFER_BACKOFF="${PREFER_BACKOFF:-1800}"
+BOOT_GRACE="${BOOT_GRACE:-30}"
 PING_HOSTS="1.1.1.1 8.8.8.8"
 HTTP_CHECK="http://connectivity-check.ubuntu.com/"   # answers 204
 
@@ -122,14 +127,20 @@ was_online=1
 last_prefer=0
 log "watching $IFACE (driver $DRIVER), check every ${CHECK_INTERVAL}s, prefer check every ${PREFER_INTERVAL}s"
 
-# Boot: bring Wi-Fi up ourselves instead of waiting for the first failures.
+# Boot: give NetworkManager's own autoconnect BOOT_GRACE seconds, then bring
+# Wi-Fi up ourselves instead of waiting for the first failures. Stepping in
+# sooner restarts an activation NM already has under way.
 run nmcli radio wifi on
 for _ in $(seq 30); do
     ip link show "$IFACE" >/dev/null 2>&1 && break
     sleep 2
 done
+for _ in $(seq "$((BOOT_GRACE / 2))"); do
+    [ "$(nmcli -g GENERAL.STATE dev show "$IFACE" 2>/dev/null | cut -d' ' -f1)" = 100 ] && break
+    sleep 2
+done
 if [ "$(nmcli -g GENERAL.STATE dev show "$IFACE" 2>/dev/null | cut -d' ' -f1)" != 100 ]; then
-    run timeout 45 nmcli device connect "$IFACE" || try_known_networks
+    try_known_networks
 fi
 log "$IFACE: $(nmcli -g GENERAL.CONNECTION dev show "$IFACE" 2>/dev/null || echo down)"
 while true; do
@@ -159,10 +170,9 @@ while true; do
 
     step=$((step + 1))
     case "$step" in
-        1) run timeout 45 nmcli device connect "$IFACE" ;;
-        2) try_known_networks ;;
-        3) run nmcli radio wifi off; sleep 5; run nmcli radio wifi on; sleep 15 ;;
-        4) reload_driver ;;
+        1) try_known_networks ;;
+        2) run nmcli radio wifi off; sleep 5; run nmcli radio wifi on; sleep 15 ;;
+        3) reload_driver ;;
         *) log "all recovery steps failed; retrying in ${COOLDOWN}s"
            step=0
            sleep "$COOLDOWN" ;;
