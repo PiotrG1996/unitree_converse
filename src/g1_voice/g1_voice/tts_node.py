@@ -50,6 +50,7 @@ from g1_voice.logic import (ROBOT_IP, interface_for_ip, is_polish_text,
 
 PLAYBACK_RATE = 16000
 _TURN_END = object()
+_TEXT_START = object()  # before a text outside a turn (say_text, VLM answer)
 SONGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'songs')
 
 
@@ -459,6 +460,8 @@ class TTSNode(Node):
             self._put(_TURN_END)
 
     def _enqueue_text(self, language, text, turn=None):
+        if turn is None:
+            self._put(_TEXT_START)
         sentences, rest = self._split(text)
         self._emit(turn, language, sentences + ([rest] if rest else []))
 
@@ -494,8 +497,9 @@ class TTSNode(Node):
         failed = False  # synthesis failed: skip the rest of this reply
         while rclpy.ok():
             item = self._queue.get()
-            if item is _TURN_END or isinstance(item, (_FirstAudio, _Song)):
-                failed = failed and item is not _TURN_END
+            if (item is _TURN_END or item is _TEXT_START
+                    or isinstance(item, (_FirstAudio, _Song))):
+                failed = failed and isinstance(item, _Song)
                 self._audio.put(item)
                 continue
             language, text = item
@@ -527,7 +531,8 @@ class TTSNode(Node):
             item = self._next_audio()
             if isinstance(item, _FirstAudio):
                 timing_turn = item.turn
-            elif item is _TURN_END:
+                failed = False
+            elif item is _TURN_END or item is _TEXT_START:
                 failed = False
             elif isinstance(item, _Song):
                 self._sing(item)

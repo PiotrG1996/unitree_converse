@@ -64,6 +64,10 @@ class FakeTTS:
                 if markers:
                     items.append('FIRST')
                 continue
+            if item is tts_node._TEXT_START:
+                if markers:
+                    items.append('START')
+                continue
             items.append('END' if item is tts_node._TURN_END else item)
         return items
 
