@@ -67,6 +67,10 @@ class FakeTTS:
         return self._song
 
 
+# Made with scripts/make_song.py: each must keep its score.
+MADE_SONGS = ('cicha_noc', 'jingle_bells', 'kotek', 'silent_night', 'twinkle')
+
+
 class SongTest(unittest.TestCase):
 
     def setUp(self):
@@ -76,8 +80,10 @@ class SongTest(unittest.TestCase):
         self.assertIn('kotek', self.tts._songs)
         for name, path in self.tts._songs.items():
             pcm = tts_node.load_song(path)
-            self.assertTrue(5 < len(pcm) / SECOND < 60, name)
-            self.assertTrue(os.path.isfile(path[:-4] + '.json'), name)
+            # Sung by the robot: a score beside it. Without one it is a recording.
+            sung = os.path.isfile(path[:-4] + '.json')
+            self.assertTrue(5 < len(pcm) / SECOND < (60 if sung else 600), name)
+            self.assertTrue(sung or name not in MADE_SONGS, name)
 
     def test_only_listed_songs_are_queued(self):
         for name in ('', 'nope', '../songs/kotek', '/etc/passwd', 'kotek.wav'):
