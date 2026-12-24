@@ -25,3 +25,8 @@ src/g1_voice/g1_voice.egg-info/
 # training scripts save there by default, also via the scripts/ links).
 /data/
 /models/
+
+# Song recordings stay on the robot: this repository is public and they are copyrighted.
+# A new song made with scripts/make_song.py needs `git add -f`.
+src/g1_voice/g1_voice/songs/*.mp3
+src/g1_voice/g1_voice/songs/*.wav
