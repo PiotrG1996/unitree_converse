@@ -9,6 +9,9 @@ Text-to-speech node: speaks LLM replies with Piper on the G1 speaker.
   on /g1/voice/trigger starts the next listening turn.
 * /g1/voice/say_text speaks exact text (SELECT button); /g1/voice/speak_enable
   mutes/unmutes (F3).
+* /g1/voice/play_song sings a prepared song (songs/*.wav, made with
+  scripts/make_song.py) by name; /g1/voice/stop_song cuts it short.
+  /g1/voice/songs tells which songs exist and which one is playing.
 * /g1/tts/status is ``speaking`` while audio plays and ``idle`` once the
   queue is drained and the speaker has played it out.
 * A whole reply is one speaker stream (g1_audio_worker.py): sentences follow
@@ -20,6 +23,7 @@ at a clause (``logic.split_speakable``) so speech starts sooner. Each reply
 logs its latency from the transcript to the first token and first audio.
 """
 
+import glob
 import io
 import json
 import os
@@ -40,11 +44,13 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import Bool, String
 
+from g1_voice.g1_audio_worker import LEAD_SEC, split_at_pauses
 from g1_voice.logic import (ROBOT_IP, interface_for_ip, is_polish_text,
                             split_language, split_speakable)
 
 PLAYBACK_RATE = 16000
 _TURN_END = object()
+SONGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'songs')
 
 
 class _FirstAudio:
@@ -54,6 +60,31 @@ class _FirstAudio:
 
     def __init__(self, turn):
         self.turn = turn
+
+
+class _Song:
+    """Queue item: a prepared song, played instead of synthesized text."""
+
+    __slots__ = ('name', 'pcm', 'stop')
+
+    def __init__(self, name, pcm):
+        self.name = name
+        self.pcm = pcm
+        self.stop = threading.Event()
+
+
+def list_songs(folder=SONGS_DIR):
+    """Return {name: path} of the prepared songs."""
+    return {os.path.splitext(os.path.basename(p))[0]: p
+            for p in sorted(glob.glob(os.path.join(folder, '*.wav')))}
+
+
+def load_song(path):
+    """Read a song as 16 kHz mono s16le PCM bytes; ValueError for any other format."""
+    with wave.open(path, 'rb') as wf:
+        if (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) != (PLAYBACK_RATE, 1, 2):
+            raise ValueError('{} is not 16 kHz mono 16-bit'.format(path))
+        return wf.readframes(wf.getnframes())
 
 
 def resample(audio, src_rate, dst_rate=PLAYBACK_RATE):
@@ -145,6 +176,14 @@ class AudioPlayer:
             return
         self.stream_open = False
         self._command({'command': 'end'}, b'', timeout=15.0)
+
+    def stop(self):
+        """Cut the open stream short (no-op if none)."""
+        if not self.stream_open:
+            return
+        self.stream_open = False
+        self._play_end = 0.0
+        self._command({'command': 'stop'}, b'', timeout=15.0)
 
     def _command(self, message, payload, timeout):
         try:
@@ -283,6 +322,8 @@ class TTSNode(Node):
         self._pending = 0            # items queued but not yet played
         self._pending_lock = threading.Lock()
         self._speaking = False
+        self._songs = list_songs()
+        self._song = None            # the song queued or playing: one at a time
         self._player = AudioPlayer(interface, self.get_logger())
 
         self.status_pub = self.create_publisher(String, '/g1/tts/status', 10)
@@ -291,6 +332,14 @@ class TTSNode(Node):
         self.create_subscription(String, 'llm_stream', self._on_stream, 10)
         self.create_subscription(String, 'llm_response', self._on_response, 10)
         self.create_subscription(String, '/g1/voice/say_text', self._on_say, 10)
+        # Repeated as well as latched: rosbridge may subscribe before this node is up.
+        self.songs_pub = self.create_publisher(
+            String, '/g1/voice/songs',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(String, '/g1/voice/play_song', self._on_play_song, 10)
+        self.create_subscription(Bool, '/g1/voice/stop_song', self._on_stop_song, 10)
+        self.create_timer(5.0, self._publish_songs)
+        self._publish_songs()
         self.create_subscription(String, '/g1/voice/vlm_reply', self._on_vlm_reply, 10)
         self.create_subscription(Bool, '/g1/voice/speak_enable', self._on_speak_enable, 10)
         self.create_subscription(
@@ -372,6 +421,33 @@ class TTSNode(Node):
         if text:
             self._enqueue_text(marker or self._guess_language(text), text)
 
+    def _on_play_song(self, msg):
+        name = msg.data.strip()
+        if name not in self._songs:
+            self.get_logger().warn('No such song: {!r}'.format(name[:60]))
+            return
+        if self._song is not None:
+            self.get_logger().warn('Already singing {}: {} ignored'.format(
+                self._song.name, name))
+            return
+        try:
+            song = _Song(name, load_song(self._songs[name]))
+        except (OSError, EOFError, ValueError, wave.Error) as exc:
+            self.get_logger().error('Cannot read song {}: {}'.format(name, exc))
+            return
+        self._song = song
+        self._put(song)
+
+    def _on_stop_song(self, msg):
+        song = self._song
+        if msg.data and song is not None:
+            song.stop.set()
+
+    def _publish_songs(self):
+        song = self._song
+        self.songs_pub.publish(String(data=json.dumps(
+            {'songs': list(self._songs), 'playing': song.name if song else None})))
+
     def _on_vlm_reply(self, msg):
         language, text = split_language(msg.data)
         if not text:
@@ -418,7 +494,7 @@ class TTSNode(Node):
         failed = False  # synthesis failed: skip the rest of this reply
         while rclpy.ok():
             item = self._queue.get()
-            if item is _TURN_END or isinstance(item, _FirstAudio):
+            if item is _TURN_END or isinstance(item, (_FirstAudio, _Song)):
                 failed = failed and item is not _TURN_END
                 self._audio.put(item)
                 continue
@@ -453,6 +529,8 @@ class TTSNode(Node):
                 timing_turn = item.turn
             elif item is _TURN_END:
                 failed = False
+            elif isinstance(item, _Song):
+                self._sing(item)
             elif item is not None and not failed:
                 pcm, synth_time, language, text = item
                 self._set_speaking(True)
@@ -472,6 +550,36 @@ class TTSNode(Node):
             if item is _TURN_END:
                 self._finish_playback()
             self._item_done(item is _TURN_END)
+
+    def _sing(self, song):
+        """
+        Play a song piece by piece, so that a stop is noticed while it plays.
+
+        The wait that keeps LEAD_SEC queued happens here, not in the audio
+        worker: the worker cannot take a stop while it is waiting.
+        """
+        def interrupted(seconds):
+            return song.stop.wait(max(0.0, seconds)) or not self.speak_enabled
+
+        try:
+            if interrupted(0):
+                return
+            self._set_speaking(True)
+            self._publish_songs()
+            for piece in split_at_pauses(song.pcm):
+                if interrupted(self._player.seconds_queued() - LEAD_SEC):
+                    break
+                self._player.play(piece)
+            if interrupted(self._player.seconds_queued()):
+                self._player.stop()
+                self.get_logger().info('Song {} stopped'.format(song.name))
+            else:
+                self.get_logger().info('Sang {}'.format(song.name))
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            self.get_logger().error('Song {} failed: {}'.format(song.name, exc))
+        finally:
+            self._song = None
+            self._publish_songs()
 
     # Close an open stream this long before the speaker would run out of audio.
     _CLOSE_MARGIN_SEC = 0.3

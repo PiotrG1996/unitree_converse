@@ -10,6 +10,8 @@ participant. Protocol (stdin/stdout, one JSON line each):
   -> {"ok": true} | {"ok": false, "error": "..."}  once the audio is sent
   <- {"command": "end"}
   -> {"ok": true} | {"ok": false, "error": "..."}  once it has played out
+  <- {"command": "stop"}
+  -> {"ok": true} | {"ok": false, "error": "..."}  once playback was cut short
 
 Consecutive "play" commands continue ONE AudioHub stream; "end" waits until
 the buffered audio has played and then stops it. tts_node sends a whole
@@ -138,12 +140,12 @@ def serve(client, stdin, send):
             except Exception as exc:  # noqa: BLE001
                 _stop_quietly(streamer)
                 send({'ok': False, 'error': str(exc)})
-        elif command == 'end':
+        elif command in ('end', 'stop'):
             if streamer is None:
                 send({'ok': True})
                 continue
             try:
-                streamer.end()
+                streamer.end() if command == 'end' else streamer.stop()
                 send({'ok': True})
             except Exception as exc:  # noqa: BLE001
                 _stop_quietly(streamer)

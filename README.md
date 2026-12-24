@@ -101,6 +101,9 @@ Nodes are started by [voice_real.launch.py](src/g1_voice/launch/voice_real.launc
 | `/g1/tts/status` | String | tts -> stt, wake word | `speaking` / `idle` (echo guard) |
 | `/g1/voice/say_text` | String | SELECT, manual -> tts | Speak exact text |
 | `/g1/voice/speak_enable` | Bool | F3 -> tts | Mute / unmute |
+| `/g1/voice/play_song` | String | cockpit, manual -> tts | Sing a prepared song by name (`g1_voice/songs/*.wav`) |
+| `/g1/voice/stop_song` | Bool | cockpit, manual -> tts | Cut the song short |
+| `/g1/voice/songs` | String | tts -> cockpit | JSON `{"songs": [...], "playing": name or null}`, latched |
 | `/g1/robot_state` | String | robot_state | State block, every 30 s (diagnostics) |
 | `/g1/voice/vlm_handoff`, `/g1/voice/vlm_handoff_status` | Bool, String | robot_state <-> assistant_mode | LLM/VLM model lease for camera questions and approaches ([protocol](src/g1_voice/README.md#model-lease-handoff)) |
 | `/g1/voice/vlm_reply` | String | robot_state -> tts | Spoken replies that are not LLM turns |

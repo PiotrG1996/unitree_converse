@@ -220,9 +220,16 @@ off sentence endings and made speech pause every few seconds.
 | | Topic | Type |
 |---|---|---|
 | pub | `/g1/tts/status` | String: `speaking` / `idle` |
+| pub | `/g1/voice/songs` | String (JSON, latched): the prepared songs and the one playing |
+| sub | `/g1/voice/stop_song` | Bool |
 | pub | `/g1/voice/trigger` (next turn in a session) | Bool |
-| sub | `llm_stream`, `llm_response`, `/g1/stt/transcript`, `/g1/voice/say_text`, `/g1/voice/vlm_reply` | String |
+| sub | `llm_stream`, `llm_response`, `/g1/stt/transcript`, `/g1/voice/say_text`, `/g1/voice/play_song`, `/g1/voice/vlm_reply` | String |
 | sub | `/g1/voice/speak_enable`, `/g1/voice/continuous_start`, `/g1/voice/continuous_stop`, `/g1/wake/session_state` | Bool, String |
+
+Songs are WAV files in `g1_voice/songs/`, sung by the same Piper voices and made
+ahead of time from the score beside them: `python3 scripts/make_song.py <score>.json`
+(needs onnx and librosa; the robot only plays the WAV). A recording of a person works
+too: 16 kHz, mono, 16-bit. New songs appear after a restart of the service.
 
 ### button_trigger_node: wireless controller
 | Button | Action |
