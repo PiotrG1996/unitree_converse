@@ -43,6 +43,8 @@ class Ports:
 def skill_phrase(skill, language):
     """Return what Aletta says when a walk / turn command is sent (before it is carried out)."""
     args = skill['args']
+    if skill['skill'] == 'find_object':
+        return _say(language, 'Looking for: {}.'.format(args['name']), 'Szukam: {}.'.format(args['name']))
     if skill['skill'] == 'turn':
         deg = args['degrees']
         if abs(deg) >= 179:

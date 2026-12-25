@@ -317,6 +317,12 @@ class RobotStateNode(Node):
                      if self.movement_skills and parse_spoken_command else None)
             if skill is not None:
                 language = language or ('pl' if is_polish_text(text) else 'en')
+                if skill['skill'] == 'find_object' and self.vision.approach_dry_run:
+                    # Same gate as "go to the chair": no walking to objects by voice until it is set false.
+                    self._publish_vlm_reply(language, (
+                        'Walking to objects by voice is switched off.' if language == 'en'
+                        else 'Podchodzenie do przedmiotów na głos jest wyłączone.'))
+                    return
                 self.skills.request(skill, language, request_id)
                 return
             movement = parse_movement_command(text) if HAVE_INTERFACES else None

@@ -488,3 +488,9 @@ def test_skill_stop_is_sent_immediately_and_silently():
     SkillDispatcher(ports).stop('s1')
     assert ports.skills == [{'id': 's1', 'skill': 'stop', 'args': {}}]
     assert ports.replies == []
+
+
+def test_find_phrase():
+    find = {'skill': 'find_object', 'args': {'name': 'chair'}}
+    assert skill_phrase(find, 'en') == 'Looking for: chair.'
+    assert skill_phrase(find, 'pl') == 'Szukam: chair.'
