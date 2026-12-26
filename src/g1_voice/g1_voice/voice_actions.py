@@ -45,6 +45,9 @@ def skill_phrase(skill, language):
     args = skill['args']
     if skill['skill'] == 'find_object':
         return _say(language, 'Looking for: {}.'.format(args['name']), 'Szukam: {}.'.format(args['name']))
+    if skill['skill'] == 'walk_back':
+        return _say(language, 'Walking {:g} {} back.'.format(args['distance_m'], 'meter' if args['distance_m'] == 1 else 'meters'),
+                    'Cofam się {} m.'.format(('%g' % args['distance_m']).replace('.', ',')))
     if skill['skill'] == 'turn':
         deg = args['degrees']
         if abs(deg) >= 179:
