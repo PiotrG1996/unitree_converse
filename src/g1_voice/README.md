@@ -54,6 +54,7 @@ confirm spoken GPT responses.
 | sub | `/public_network_status`, `/gpt_state` | String (robot) |
 | sub | `/api/gpt/request` (logged: questions chat_go receives), `/api/robot_state/response` | unitree_api |
 | sub | `/g1/voice/assistant_toggle`, `/g1/wake/session_state` | Bool, String |
+| srv | `/g1/voice/use_aletta` (true = Aletta, false = Unitree GPT; the cockpit) | std_srvs/SetBool |
 
 ### unitree_gpt_observation_node: read-only advisory events
 
@@ -172,9 +173,10 @@ Matching is deliberately strict because a match can move the robot.
 | Transcript | Handled as | Notes |
 |---|---|---|
 | a bare stop ("stop", "please stop moving", "zatrzymaj się") | `stop` skill and cancel of any approach | Every word must be a stop word or filler; "why did you stop talking?" is ordinary chat. `movement_skills: false` skips the skill, the approach is still cancelled |
-| walk / turn phrases ("walk forward two meters", "turn left", "obróć się w lewo") | skill request on `/skills/request` | Parsed by `g1_navigation_ai` (skipped if it is not installed or `movement_skills` is false). Announced only once the skill server accepts; refusals (distance limit, safety) are spoken; no reply in 3 s: "Movement is not available" |
+| walk / turn phrases ("walk forward two meters", "turn left", "step back", "walk left", "obróć się w lewo") | skill request on `/skills/request` | Parsed by `g1_navigation_ai` (skipped if it is not installed or `movement_skills` is false). Announced only once the skill server accepts; refusals (distance limit, safety) are spoken as one plain sentence ([`refusals.py`](g1_voice/refusals.py); the technical reason is in the log); a longer way back or sideways is cut to 0.5 m and announced as such; no reply in 3 s: "Movement is not available" |
 | "go to / approach / podejdź do / idź do ..." plus an object | `/approach_object` goal | Needs a preposition for go/walk/move ("go ahead", "walk me through" are chat). `approach_dry_run` (default **true**) plans without moving. Needs the separate approach launch below |
 | scene questions ("what do you see", "co widzisz") | camera question: VLM describes, then the LLM answers from that description | Needs the VLM node; see the model lease below |
+| any other short sentence that starts like a movement ("move across", "come back", "turn laughed") | spoken hint, no movement | "I did not understand that movement. You can say turn left, or step back, for example." Idioms ("go on", "turn the volume down") are chat. Needs `movement_skills` and `g1_navigation_ai` |
 
 #### Model lease (handoff)
 

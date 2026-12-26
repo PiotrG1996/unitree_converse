@@ -16,6 +16,7 @@
 
   <depend>rclpy</depend>
   <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
   <depend>rcl_interfaces</depend>
   <depend>bob_llm</depend>
   <depend>unitree_go</depend>

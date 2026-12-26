@@ -14,6 +14,7 @@ import json
 import uuid
 
 from g1_voice.logic import build_vlm_analysis_prompt
+from g1_voice.refusals import refusal_phrase
 
 VLM_PHASE_TIMEOUT_SEC = 120.0   # every phase but 'query' (which has its own limit)
 SKILL_REPLY_TIMEOUT_SEC = 3.0   # the skill server did not answer at all
@@ -44,10 +45,20 @@ def skill_phrase(skill, language):
     """Return what Aletta says when a walk / turn command is sent (before it is carried out)."""
     args = skill['args']
     if skill['skill'] == 'find_object':
-        return _say(language, 'Looking for: {}.'.format(args['name']), 'Szukam: {}.'.format(args['name']))
+        return _say(language, 'Looking for: {}.'.format(args['name']),
+                    'Szukam: {}.'.format(args['name']))
     if skill['skill'] == 'walk_back':
-        return _say(language, 'Walking {:g} {} back.'.format(args['distance_m'], 'meter' if args['distance_m'] == 1 else 'meters'),
-                    'Cofam się {} m.'.format(('%g' % args['distance_m']).replace('.', ',')))
+        dist = args['distance_m']
+        return _say(language,
+                    'Walking {:g} {} back.'.format(dist, 'meter' if dist == 1 else 'meters'),
+                    'Cofam się {} m.'.format(('%g' % dist).replace('.', ',')))
+    if skill['skill'] == 'walk_side':
+        left, dist = args['left_m'] > 0, abs(args['left_m'])
+        return _say(language,
+                    'Stepping {:g} {} to the {}.'.format(
+                        dist, 'meter' if dist == 1 else 'meters', 'left' if left else 'right'),
+                    'Idę bokiem {} m w {}.'.format(
+                        ('%g' % dist).replace('.', ','), 'lewo' if left else 'prawo'))
     if skill['skill'] == 'turn':
         deg = args['degrees']
         if abs(deg) >= 179:
@@ -63,6 +74,35 @@ def skill_phrase(skill, language):
         return 'Walking {:g} {} {}.'.format(dist, 'meter' if dist == 1 else 'meters', way)
     way = 'do przodu' if fwd else ('w lewo' if left > 0 else 'w prawo')
     return 'Idę {} m {}.'.format(('%g' % dist).replace('.', ','), way)   # Polish decimal comma
+
+
+def accepted_phrase(status, language, phrase):
+    """
+    Return `phrase`, or what the robot really walks if that is less than asked.
+
+    The skill server cuts a way short and then sends args with asked_m.
+    """
+    args = status.get('args')
+    if not isinstance(args, dict) or 'asked_m' not in args:
+        return phrase
+    dist = args.get('distance_m', abs(args.get('left_m', 0.0)))
+    return _say(language, 'I can go {:g} meters that way at a time. '.format(dist),
+                'W tę stronę mogę iść po {} m. '.format(('%g' % dist).replace('.', ','))
+                ) + skill_phrase({'skill': status.get('skill'), 'args': args}, language)
+
+
+def unclear_movement_phrase(language):
+    """
+    Return what Aletta says to a movement she did not understand.
+
+    It ends in "for example" on purpose: if the microphone caught the end of
+    it, "step back" alone would be a command.
+    """
+    return _say(language,
+                'I did not understand that movement. '
+                'You can say turn left, or step back, for example.',
+                'Nie zrozumiałam tego ruchu. '
+                'Możesz powiedzieć: skręć w lewo, albo cofnij się, na przykład.')
 
 
 def _say(language, english, polish):
@@ -105,17 +145,14 @@ class SkillDispatcher:
         sent, language, phrase = pending
         if status.get('state') == 'accepted':
             if sent is not None:
-                self.ports.reply(language, phrase)
+                self.ports.reply(language, accepted_phrase(status, language, phrase))
                 self.pending[request_id] = (None, language, phrase)
             return
         del self.pending[request_id]
         if status.get('state') in ('rejected', 'failed'):
             self.ports.log_warn('Skill %s %s: %s' % (
                 status.get('skill'), status.get('state'), status.get('message')))
-            self.ports.reply(language, _say(
-                language,
-                'I cannot do that now: {}.'.format(status.get('message', '').rstrip('.')),
-                'Nie mogę tego teraz zrobić.'))
+            self.ports.reply(language, refusal_phrase(status.get('message'), language))
 
     def check_replies(self):
         """Tell the user when the skill server never answered a request."""
@@ -262,7 +299,8 @@ class VisionOrchestrator:
         if result.success:
             text = _say(language, 'Reached %s.' % result.label, 'Dotarłem do: %s.' % result.label)
         else:
-            text = _say(language, result.message, 'Nie udało się: %s' % result.message)
+            self.ports.log_warn('Approach failed: %s' % result.message)
+            text = refusal_phrase(result.message, language)
         self.ports.reply(language, text)
 
     def _release_approach_lease(self):

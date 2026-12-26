@@ -33,9 +33,9 @@ from g1_voice.logic import (
     format_local_time, is_polish_text,
     match_parameters, format_parameters, interface_for_ip, interface_ip,
     is_movement_stop, parse_movement_command, parameter_value,
-    split_language, summarize_graph, tag_language,
+    sounds_like_movement, split_language, summarize_graph, tag_language,
 )
-from g1_voice.voice_actions import SkillDispatcher, VisionOrchestrator
+from g1_voice.voice_actions import SkillDispatcher, unclear_movement_phrase, VisionOrchestrator
 
 try:  # camera questions, approach actions and interaction events (unitree_os ros2_ws)
     from unitree_os_interfaces.action import ApproachObject
@@ -241,7 +241,8 @@ class RobotStateNode(Node):
         lines = summarize_graph(nodes, topics)
         if self.assistant_mode:
             lines.append('Assistant mode: {} (Unitree GPT answers by default while the '
-                         'robot is online; saying "Aletta" switches to Aletta)'.format(
+                         'robot is online; F1 on the remote or the cockpit switches '
+                         'to Aletta)'.format(
                              self.assistant_mode))
         settings = format_parameters(self._params)
         if settings:
@@ -318,7 +319,8 @@ class RobotStateNode(Node):
             if skill is not None:
                 language = language or ('pl' if is_polish_text(text) else 'en')
                 if skill['skill'] == 'find_object' and self.vision.approach_dry_run:
-                    # Same gate as "go to the chair": no walking to objects by voice until it is set false.
+                    # Same gate as "go to the chair": no walking to objects by voice
+                    # until it is set false.
                     self._publish_vlm_reply(language, (
                         'Walking to objects by voice is switched off.' if language == 'en'
                         else 'Podchodzenie do przedmiotów na głos jest wyłączone.'))
@@ -333,6 +335,15 @@ class RobotStateNode(Node):
         if HAVE_INTERFACES and self.assistant_mode == 'aletta' and asks_about_scene(text):
             language = language or ('pl' if is_polish_text(text) else 'en')
             self.vision.request_scene(text, language, request_id)
+            return
+        if (self.assistant_mode == 'aletta' and self.movement_skills and parse_spoken_command
+                and sounds_like_movement(text) and not asks_about_system(text)):
+            # The LLM would invent a reason for not moving ("I'm in idle motion mode").
+            language = language or ('pl' if is_polish_text(text) else 'en')
+            self.get_logger().info('Movement not understood, nothing sent: "%s"' % text)
+            self._publish_interaction_event(
+                request_id, 'aletta_stt', 'skill_request', 'not_understood', text)
+            self._publish_vlm_reply(language, unclear_movement_phrase(language))
             return
         parts = [self.state_block(system=asks_about_system(text), text=text)]
         if language in LANGUAGE_NAMES:

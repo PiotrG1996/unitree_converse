@@ -5,10 +5,13 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
+from g1_voice.refusals import refusal_phrase, UNKNOWN  # noqa: E402
 from g1_voice.voice_actions import (  # noqa: E402
-    SkillDispatcher, VisionOrchestrator, skill_phrase)
+    SkillDispatcher, unclear_movement_phrase, VisionOrchestrator, skill_phrase)
 
 
 class Future:
@@ -367,8 +370,9 @@ def test_approach_unavailable_server_is_reported_without_taking_the_lease():
 def test_failed_approach_speaks_the_server_message():
     ports, vision = make_vision()
     vision.start_approach(('the chair', ''), 'en', 'a1')
-    vision.on_approach_result(approach_result(success=False, message='Target not found.'))
-    assert ports.replies[-1] == ('en', 'Target not found.')
+    vision.on_approach_result(approach_result(
+        success=False, message='the chair not found (not seen; looked all around)'))
+    assert ports.replies[-1] == ('en', 'I do not see the chair anywhere.')
 
 
 def test_stop_cancels_the_goal_and_releases_the_lease_once():
@@ -470,14 +474,14 @@ def test_skill_status_speaks_failures_and_times_out_silent_servers():
                       'b': (now, 'pl', 'Obracam się w lewo o 90 stopni.'),
                       'c': (now - 5.0, 'en', 'Turning around.')}
 
-    skills.on_status(status('a', 'rejected', 'over the 3.0 m limit'))
+    skills.on_status(status('a', 'rejected', 'walk distance 5.0 m is over the 3.0 m limit'))
     skills.on_status(status('b', 'accepted'))
     skills.on_status(status('zzz', 'failed', 'not ours'))
     skills.on_status('not json')
     skills.on_status('[1, 2]')
     skills.check_replies()
 
-    assert ports.replies == [('en', 'I cannot do that now: over the 3.0 m limit.'),
+    assert ports.replies == [('en', 'That is too far. I can walk at most 3 meters at a time.'),
                              ('pl', 'Obracam się w lewo o 90 stopni.'),
                              ('en', 'Movement is not available right now.')]
     assert set(skills.pending) == {'b'}
@@ -494,3 +498,132 @@ def test_find_phrase():
     find = {'skill': 'find_object', 'args': {'name': 'chair'}}
     assert skill_phrase(find, 'en') == 'Looking for: chair.'
     assert skill_phrase(find, 'pl') == 'Szukam: chair.'
+
+
+def test_no_part_of_the_unclear_movement_hint_is_a_command():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    for language in ('en', 'pl'):
+        words = unclear_movement_phrase(language).split()
+        for start in range(len(words)):       # the microphone may catch the end of it
+            assert parse(' '.join(words[start:])) is None
+
+
+def test_sideways_phrases():
+    left = {'skill': 'walk_side', 'args': {'left_m': 0.5}}
+    right = {'skill': 'walk_side', 'args': {'left_m': -0.3}}
+    assert skill_phrase(left, 'en') == 'Stepping 0.5 meters to the left.'
+    assert skill_phrase(right, 'en') == 'Stepping 0.3 meters to the right.'
+    assert skill_phrase(right, 'pl') == 'Idę bokiem 0,3 m w prawo.'
+
+
+def test_a_way_cut_short_is_announced_with_its_real_length():
+    ports = FakePorts()
+    skills = SkillDispatcher(ports)
+    skills.request({'skill': 'walk_back', 'args': {'distance_m': 2.0}}, 'en', 'a')
+    skills.on_status(json.dumps({
+        'id': 'a', 'skill': 'walk_back', 'state': 'accepted', 'message': '',
+        'args': {'distance_m': 0.5, 'asked_m': 2.0}}))
+    skills.request({'skill': 'walk_side', 'args': {'left_m': -1.0}}, 'pl', 'b')
+    skills.on_status(json.dumps({
+        'id': 'b', 'skill': 'walk_side', 'state': 'accepted', 'message': '',
+        'args': {'left_m': -0.5, 'asked_m': 1.0}}))
+    skills.request({'skill': 'walk_back', 'args': {'distance_m': 0.3}}, 'en', 'c')
+    skills.on_status(json.dumps({
+        'id': 'c', 'skill': 'walk_back', 'state': 'accepted', 'message': '',
+        'args': {'distance_m': 0.3}}))
+    assert ports.replies == [
+        ('en', 'I can go 0.5 meters that way at a time. Walking 0.5 meters back.'),
+        ('pl', 'W tę stronę mogę iść po 0,5 m. Idę bokiem 0,5 m w prawo.'),
+        ('en', 'Walking 0.3 meters back.')]
+
+
+# Messages as the skill server, the safety supervisor and the approach node write them
+# -> a part of what Aletta says.
+MONITOR = 'autonomy stopped (/approach_safety_monitor): '
+STOP = 'obstacle stop (/approach_safety_monitor): '
+REFUSALS = [
+    (MONITOR + 'floor 0.35 m ahead gives no depth (a hole, or a plain floor)', 'see the floor'),
+    (STOP + 'safe distance violation: 0.35 m < 0.40 m', 'in the way'),
+    (STOP + 'safe distance violation: 0.35 m < 0.40 m; step back first', 'more room'),
+    (STOP + 'the floor ends 0.40 m ahead', 'seems to end'),
+    (STOP + 'something low 0.30 m ahead', 'in the way'),
+    (STOP + 'floor ahead not visible (camera blinded, covered or turned away, '
+     'or obstacle too close)',
+     'camera is covered'),
+    (STOP + 'no fresh free-space data', 'camera check'),
+    ('obstacle monitor /approach_safety_monitor silent', 'camera check'),
+    ('no obstacle monitor running', 'camera check'),
+    ('the safety supervisor is not running', 'not running'),
+    ('the emergency stop is latched', 'emergency stop is on'),
+    ('the robot is not armed', 'not armed'),
+    ('Autonomous Mode is off', 'Autonomous Mode is off'),
+    ('movement is disabled on this robot (skill_server allow_motion false)', 'disabled'),
+    ('bridge not healthy (no fresh lowstate)', 'no data from my body'),
+    ('operator heartbeat lost', 'connection to the operator'),
+    ('lidar shield: something 0.08 m from the body toward 95 deg', 'too close on my left'),
+    ('lidar shield: no lidar reading around the robot', 'lidar is not working'),
+    ('no lidar reading beside and behind the robot', 'lidar is not working'),
+    ('stopped after 0.4 of 1.0 m: lidar: slowing, obstacle 0.94 m toward 15 deg',
+     'I stopped after 0.4 meters. Something is too close in front of me.'),
+    ('stopped after 0.3 of 0.5 m back: lidar: obstacle 0.15 m from the body toward 180 deg',
+     'I stopped after 0.3 meters. Something is too close behind me.'),
+    ('stopped after 0.2 of 0.5 m to the left: drifted 0.16 m off the line', 'drifting'),
+    ('stopped after 0.0 of 0.5 m back: the robot does not follow the command', 'I tried'),
+    ('the lidar cannot see to the left, something may be there', 'on my left side, so'),
+    ('the lidar cannot see to the right, something may be there', 'on my right side, so'),
+    ('the lidar cannot see behind the robot, something may be there', 'behind me, so'),
+    ('the lidar sees nothing toward 270 deg, not even the floor', 'on my right side, so'),
+    ('the robot did not move in 8 s (not armed, stopped by the safety supervisor, or blocked)',
+     'I tried'),
+    ('the robot did not turn in 5 s: the robot does not follow the command', 'I tried'),
+    ('the robot did not turn in 5 s: the emergency stop is latched', 'emergency stop is on'),
+    ('turned only 40 of 90 degrees in 20 s', 'finish the turn'),
+    ('turn of 270 degrees is over the 180 degree limit', 'too large'),
+    ('walking back 0.10 m is too short (at least 0.2 m)', 'too small'),
+    ('no fresh odometry (is odom_bridge running?)', 'my position'),
+    ('it is too dark for the camera, turn on a light', 'too dark'),
+    ('YOLO cannot look for unicorn: not a COCO class', 'recognize unicorn'),
+    ('chair not found (not seen; looked all around)', 'do not see chair'),
+    ('something 0.30 m ahead and no way round (2 detours used)', 'in the way'),
+    ('emergency stop: safe distance violation: 0.35 m < 0.40 m', 'in the way'),
+    ('approach_object is not running', 'not running'),
+]
+
+
+def all_refusals():
+    for message, _part in REFUSALS + [('internal error: KeyError(3)', '')]:
+        for language in ('en', 'pl'):
+            yield message, language, refusal_phrase(message, language)
+
+
+@pytest.mark.parametrize('message, part', REFUSALS)
+def test_refusals_are_plain(message, part):
+    assert part in refusal_phrase(message, 'en')
+    assert refusal_phrase(message, 'pl') not in UNKNOWN
+
+
+def test_an_unforeseen_refusal_is_not_read_out():
+    assert refusal_phrase('internal error: KeyError(3)', 'en') == UNKNOWN[0]
+    assert refusal_phrase(None, 'pl') == UNKNOWN[1]
+
+
+def test_no_technical_words_are_spoken():
+    for _message, _language, text in all_refusals():
+        assert not any(c in text for c in '/_()<>'), text
+
+
+def test_no_end_of_a_refusal_is_a_command():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    for _message, _language, text in all_refusals():
+        words = text.split()
+        for start in range(len(words)):       # the microphone may catch the end of it
+            assert parse(' '.join(words[start:])) is None, words[start:]
+
+
+def test_the_original_reason_stays_in_the_log():
+    ports = FakePorts()
+    skills = SkillDispatcher(ports)
+    skills.pending = {'a': (None, 'en', '')}
+    skills.on_status(status('a', 'failed', REFUSALS[0][0]))
+    assert 'approach_safety_monitor' not in ports.replies[-1][1]
+    assert any(REFUSALS[0][0] in str(line) for line in ports.logs)

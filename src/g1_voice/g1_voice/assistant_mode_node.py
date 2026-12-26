@@ -34,6 +34,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
+from std_srvs.srv import SetBool
 from unitree_api.msg import Request, Response
 
 from g1_voice.logic import AssistantArbiter, gpt_state, needs_gpt_switch, network_online
@@ -88,6 +89,7 @@ class AssistantModeNode(Node):
         self.session_pub = self.create_publisher(Bool, '/g1/voice/session_request', 10)
         self.stop_pub = self.create_publisher(Bool, '/g1/voice/continuous_stop', 10)
         self.create_subscription(Bool, '/g1/voice/assistant_toggle', self._on_toggle, 10)
+        self.create_service(SetBool, '/g1/voice/use_aletta', self._on_use_aletta)
         self._online = None
         self._switching_until = 0.0  # ignore F1 while a switch is loading
         self._announce_ready = False
@@ -155,10 +157,32 @@ class AssistantModeNode(Node):
             return
         was_session = self.arbiter.session_open
         target = self.arbiter.toggle()
-        if target is None:
-            return
-        self.get_logger().info('F1: switching to {}'.format(
-            'Aletta' if target == 'aletta' else 'Unitree GPT'))
+        if target is not None:
+            self._start_switch(target, was_session, 'F1')
+
+    def _on_use_aletta(self, request, response):
+        """Choose Aletta (true) or Unitree's GPT (false); repeating it changes nothing."""
+        name = 'Aletta' if request.data else 'the Unitree assistant'
+        if (time.monotonic() < self._switching_until
+                and self.arbiter.forced_aletta != request.data):
+            response.success = False
+            response.message = 'still switching, try again in a few seconds'
+            return response
+        was_session = self.arbiter.session_open
+        result = self.arbiter.select(request.data)
+        response.success = result != 'unavailable'
+        if result == 'switch':
+            self._start_switch('aletta' if request.data else 'unitree', was_session, 'cockpit')
+            response.message = 'switching to {}, wait until it says it is ready'.format(name)
+        elif result == 'already':
+            response.message = '{} is already chosen'.format(name)
+        else:
+            response.message = 'the Unitree assistant needs the robot online'
+        return response
+
+    def _start_switch(self, target, was_session, source):
+        self.get_logger().info('{}: switching to {}'.format(
+            source, 'Aletta' if target == 'aletta' else 'Unitree GPT'))
         if target == 'aletta':
             # Unitree's GPT goes off at once; the LLM loads (~5 s), then
             # _set_llm_loaded says "ready" and opens a session.

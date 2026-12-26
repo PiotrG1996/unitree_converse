@@ -14,7 +14,7 @@ from g1_voice.logic import (  # noqa: E402
     is_movement_stop, parse_movement_command,
     looks_like_noise, match_parameters, name_cut, network_online, parameter_value, pick_language,
     needs_gpt_switch, snap_cut_to_pause, split_complete_sentences, split_language, split_speakable,
-    summarize_graph, tag_language)
+    summarize_graph, tag_language, sounds_like_movement)
 
 
 class Seg:
@@ -598,6 +598,30 @@ class AssistantArbiterTest(unittest.TestCase):
         self.assertEqual(a.mode(), 'aletta')
         self.assertEqual(a.toggle(), 'unitree')
 
+    def test_select_does_not_flip_back(self):
+        a = self.online_auto()
+        self.assertEqual(a.select(True), 'switch')
+        self.assertEqual(a.select(True), 'already')   # asked twice: still Aletta
+        self.assertEqual(a.mode(), 'aletta')
+        self.assertFalse(a.wanted_gpt())
+        self.assertEqual(a.select(False), 'switch')
+        self.assertEqual(a.mode(), 'unitree')
+
+    def test_select_right_after_start_outlasts_coming_online(self):
+        a = self.make('auto')
+        a.on_network(True)                              # online, not yet stable
+        self.assertEqual(a.select(True), 'switch')
+        self.clock.now += 20
+        a.on_network(True)
+        self.assertEqual(a.mode(), 'aletta')
+
+    def test_select_offline(self):
+        a = self.make('auto')
+        a.on_network(False)
+        self.assertEqual(a.select(True), 'already')
+        self.assertEqual(a.select(False), 'unavailable')
+        self.assertEqual(self.make('off').select(True), 'already')
+
     def test_f1_has_no_role_offline(self):
         a = self.make('auto')
         a.on_network(False)
@@ -866,3 +890,24 @@ class SystemSummaryTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_sounds_like_movement_catches_misheard_commands():
+    for text in ('Aletta, move across.', 'Move across', 'Come back.', 'Go back', 'Come here',
+                 'Turn laughed.', 'Turn.', 'Step bag', 'Can you walk sideways?', 'Take a big step',
+                 'To the left.', 'Backwards.', 'To the right', 'Aletta, idź tam.',
+                 'Obróć się trochę bardziej',
+                 'w lewo', 'Zrób jeden krok w bok', 'Turn right now please quickly'):
+        assert sounds_like_movement(text), text
+
+
+def test_sounds_like_movement_leaves_conversation_alone():
+    for text in ('', None, 'Aletta, please.', 'Right.', 'Go on.', 'Go ahead.', 'Please go ahead',
+                 'Come on',
+                 'Move on', 'Turn on the light', 'Turn the volume down', 'Walk me through it',
+                 'Step by step', 'Go to sleep', 'Go to the next topic', 'Why did you move?',
+                 'How do you walk?', 'I left the door open', 'You turned left',
+                 'What is your battery?',
+                 'Idź spać', 'Chodzi o baterię', 'Is it moving forward?',
+                 'Turn that long story you told me yesterday into a poem'):
+        assert not sounds_like_movement(text), text

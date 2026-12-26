@@ -724,6 +724,22 @@ class AssistantArbiter:
         self.forced_aletta = not self.forced_aletta
         return 'aletta' if self.forced_aletta else 'unitree'
 
+    def select(self, aletta):
+        """
+        Choose the assistant outright (the cockpit), whichever answers now.
+
+        Returns ``'switch'`` when the choice changed, ``'already'`` when that
+        one was chosen before, or ``'unavailable'`` when only Aletta can
+        answer (robot offline, or policy not ``auto``) and Unitree was asked for.
+        """
+        # 'pending' (just started) counts: the choice must outlast coming online.
+        if self.policy != 'auto' or self.network() == 'offline':
+            return 'already' if aletta else 'unavailable'
+        if self.forced_aletta == bool(aletta):
+            return 'already'
+        self.forced_aletta = bool(aletta)
+        return 'switch'
+
     def wanted_gpt(self):
         """True/False: chat_go should run / be off; None: leave it alone."""
         if self.policy == 'leave':
@@ -1023,6 +1039,42 @@ def is_movement_stop(text):
     words = re.findall(r'[^\W_]+', normalized, flags=re.UNICODE)
     return (bool(set(words) & _STOP_WORDS)
             and set(words) <= _STOP_WORDS | _STOP_FILLER)
+
+
+# "Move across", "turn laughed", "step bag": a movement verb first, but no known command.
+_MOVE_POLITE = (
+    r'(?:(?:aletta|robot|please|now|ok|okay|can|could|would|you|just'
+    r'|proszę|prosze|teraz|możesz|mozesz|czy) )*')
+_MOVE_START = re.compile(
+    '^' + _MOVE_POLITE + r'(?:(?:walk|move|turn|rotate|spin|step|go|come'
+    r'|(?:take|make)(?: \w+){0,2} steps?'
+    r'|idź|idz|przejdź|przejdz|chodź|chodz|rusz|przesuń|przesun'
+    r'|obróć|obroc|odwróć|odwroc|skręć|skrec'
+    r'|cofnij|(?:zrób|zrob)(?: \w+){0,2} krok\w*)\b'
+    # The verb was lost: only a direction is left. "Right." alone is an answer, not a direction.
+    r'|(?:to the )?(?:left|backwards?|forwards?)$|to the right$'
+    r'|(?:w|do) (?:lewo|prawo|przodu|tyłu|tylu)$)')
+# Ordinary uses of those verbs: "go on", "turn the volume down", "step by step".
+_MOVE_IDIOM = re.compile(
+    r'\b(?:on|off|up|down|over|into|through|by step'
+    r'|volume|music|light|lights|sound|dalej|głośniej|ciszej)\b'
+    r'|^' + _MOVE_POLITE + r'go ahead\b')
+_MOVE_MAX_WORDS = 8
+
+
+def sounds_like_movement(text):
+    """
+    Return True for a short sentence that looks like a movement command.
+
+    Only for sentences no command parser accepted: the answer is a spoken hint,
+    never a movement, so a wrong guess costs one odd reply.
+    """
+    words = re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text or '').lower())
+    sentence = ' '.join(words)
+    return (len(words) <= _MOVE_MAX_WORDS
+            and not set(words) & _NON_TARGET_WORDS
+            and bool(_MOVE_START.search(sentence))
+            and not _MOVE_IDIOM.search(sentence))
 
 
 def build_vlm_analysis_prompt(question, analysis, language, robot_state=''):
