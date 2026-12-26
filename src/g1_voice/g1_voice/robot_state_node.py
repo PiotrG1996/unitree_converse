@@ -35,7 +35,8 @@ from g1_voice.logic import (
     is_movement_stop, parse_movement_command, parameter_value,
     sounds_like_movement, split_language, summarize_graph, tag_language,
 )
-from g1_voice.voice_actions import SkillDispatcher, unclear_movement_phrase, VisionOrchestrator
+from g1_voice.voice_actions import (
+    SkillDispatcher, unclear_movement_phrase, UnsureSpeech, VisionOrchestrator)
 
 try:  # camera questions, approach actions and interaction events (unitree_os ros2_ws)
     from unitree_os_interfaces.action import ApproachObject
@@ -126,6 +127,12 @@ class RobotStateNode(Node):
             query_timeout=float(self.declare_parameter('vlm_query_timeout_s', 270.0).value))
         self.skills = SkillDispatcher(ports)
         self.movement_skills = bool(self.declare_parameter('movement_skills', True).value)
+        self.unsure = UnsureSpeech(
+            ports,
+            lambda text: (parse_spoken_command(text)
+                          if self.movement_skills and parse_spoken_command else None),
+            self._request_skill, self._stop_movement)
+        self.create_subscription(String, '/g1/stt/unsure', self._on_unsure, 10)
         self.create_subscription(
             String, '/skills/status', self._on_skill_status,
             QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE,
@@ -181,6 +188,7 @@ class RobotStateNode(Node):
 
     def _on_assistant_mode(self, msg):
         self.assistant_mode = msg.data.strip()
+        self.unsure.asked = None        # a yes to someone else is not for us
 
     def _on_speak_scene_description(self, msg):
         if msg.data:
@@ -298,6 +306,30 @@ class RobotStateNode(Node):
         lines.append('[/ROBOT STATE]')
         return '\n'.join(lines)
 
+    def _stop_movement(self, language, request_id):
+        if self.movement_skills:
+            self.skills.stop(request_id)
+        self.vision.stop_approach(language, request_id)
+
+    def _request_skill(self, skill, language, request_id):
+        steps = skill['args']['steps'] if skill['skill'] == 'plan' else [skill]
+        if (any(step['skill'] == 'find_object' for step in steps)
+                and self.vision.approach_dry_run):
+            # Same gate as "go to the chair": no walking to objects by voice
+            # until it is set false.
+            self._publish_vlm_reply(language, (
+                'Walking to objects by voice is switched off.' if language == 'en'
+                else 'Podchodzenie do przedmiotów na głos jest wyłączone.'))
+            return
+        self.skills.request(skill, language, request_id)
+
+    def _on_unsure(self, msg):
+        """Answer a turn Whisper was unsure of (stt_node waits for the reply)."""
+        language, text = split_language(msg.data)
+        if not text or self.assistant_mode != 'aletta':
+            return
+        self.unsure.on_unsure(text, language or 'en', uuid.uuid4().hex)
+
     def _on_transcript(self, msg):
         language, text = split_language(msg.data)
         if not text:
@@ -310,22 +342,16 @@ class RobotStateNode(Node):
         if self.assistant_mode == 'aletta':
             if is_movement_stop(text):
                 language = language or ('pl' if is_polish_text(text) else 'en')
-                if self.movement_skills:
-                    self.skills.stop(request_id)
-                self.vision.stop_approach(language, request_id)
+                self.unsure.asked = None
+                self._stop_movement(language, request_id)
+                return
+            if self.unsure.on_transcript(text, request_id):
                 return
             skill = (parse_spoken_command(text)
                      if self.movement_skills and parse_spoken_command else None)
             if skill is not None:
                 language = language or ('pl' if is_polish_text(text) else 'en')
-                if skill['skill'] == 'find_object' and self.vision.approach_dry_run:
-                    # Same gate as "go to the chair": no walking to objects by voice
-                    # until it is set false.
-                    self._publish_vlm_reply(language, (
-                        'Walking to objects by voice is switched off.' if language == 'en'
-                        else 'Podchodzenie do przedmiotów na głos jest wyłączone.'))
-                    return
-                self.skills.request(skill, language, request_id)
+                self._request_skill(skill, language, request_id)
                 return
             movement = parse_movement_command(text) if HAVE_INTERFACES else None
             if movement is not None:

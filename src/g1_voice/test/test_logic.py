@@ -901,6 +901,12 @@ def test_sounds_like_movement_catches_misheard_commands():
         assert sounds_like_movement(text), text
 
 
+def test_a_combined_command_may_be_longer():
+    assert sounds_like_movement('Rotate 100 degrees to the right and move across.')
+    assert not sounds_like_movement(
+        'Go home and tell me a very long story about dragons, please.')
+
+
 def test_sounds_like_movement_leaves_conversation_alone():
     for text in ('', None, 'Aletta, please.', 'Right.', 'Go on.', 'Go ahead.', 'Please go ahead',
                  'Come on',

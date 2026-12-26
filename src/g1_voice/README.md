@@ -133,6 +133,7 @@ selection, no-speech/confidence/hallucination filters.
 | | Topic | Type |
 |---|---|---|
 | pub | `/g1/stt/transcript` | String: `"[USER_LANGUAGE:en\|pl]\n<text>"` |
+| pub | `/g1/stt/unsure` | String, as the transcript: what Whisper was unsure of, when a turn has nothing else; at most `max_unsure_replies` (3) in a row. Only to ask about, never to act on |
 | pub | `/g1/stt/status` | String: `recording`, `transcribing`, `empty_turn`, `idle` |
 | sub | `/g1/voice/trigger`, `/g1/voice/stop_recording`, `/g1/voice/continuous_start`, `/g1/voice/continuous_stop` | Bool |
 | sub | `/g1/wake/detected`, `/g1/wake/session_state`, `/g1/voice/assistant_mode` | Float64, String |
@@ -153,7 +154,7 @@ read via `list_parameters`/`get_parameters`, read-only). Loads the LLM at start.
 | pub | `/g1/voice/vlm_reply` | String: spoken replies that are not LLM turns ("Stopping.", camera errors); read by tts_node |
 | pub | `/skills/request` | String (JSON): walk / turn / stop for the skill server |
 | pub | `/g1/interaction/events` | `unitree_os_interfaces/InteractionEvent` (optional, see below); carries user text |
-| sub | `/g1/stt/transcript`, `/g1/voice/assistant_mode`, `/g1/voice/vlm_handoff_status`, `/g1/tts/status`, `llm_response`, `/g1/voice/speak_scene_description`, `/skills/status` | String, Bool |
+| sub | `/g1/stt/transcript`, `/g1/stt/unsure`, `/g1/voice/assistant_mode`, `/g1/voice/vlm_handoff_status`, `/g1/tts/status`, `llm_response`, `/g1/voice/speak_scene_description`, `/skills/status` | String, Bool |
 | sub | `/vlm/status` | `unitree_os_interfaces/VLMStatus` (optional) |
 | client | `/vlm/describe` | `unitree_os_interfaces/VLMDescribe` (optional); scene questions are analyzed by the VLM before the LLM answers |
 | action client | `/approach_object` | `unitree_os_interfaces/ApproachObject` (optional) |
@@ -174,7 +175,9 @@ Matching is deliberately strict because a match can move the robot.
 |---|---|---|
 | a bare stop ("stop", "please stop moving", "zatrzymaj się") | `stop` skill and cancel of any approach | Every word must be a stop word or filler; "why did you stop talking?" is ordinary chat. `movement_skills: false` skips the skill, the approach is still cancelled |
 | walk / turn phrases ("walk forward two meters", "turn left", "step back", "walk left", "obróć się w lewo") | skill request on `/skills/request` | Parsed by `g1_navigation_ai` (skipped if it is not installed or `movement_skills` is false). Announced only once the skill server accepts; refusals (distance limit, safety) are spoken as one plain sentence ([`refusals.py`](g1_voice/refusals.py); the technical reason is in the log); a longer way back or sideways is cut to 0.5 m and announced as such; no reply in 3 s: "Movement is not available" |
+| several of those in one sentence ("rotate 100 degrees to the right and move forward", "first step back, then turn around") | one `plan` skill request, up to 5 steps | All parts must be understood, otherwise nothing moves. Announced as a whole ("Turning right 100 degrees, then walking 1 meter forward."); if a step fails the rest is dropped and she says which step and why; "stop" ends all of it |
 | "go to / approach / podejdź do / idź do ..." plus an object | `/approach_object` goal | Needs a preposition for go/walk/move ("go ahead", "walk me through" are chat). `approach_dry_run` (default **true**) plans without moving. Needs the separate approach launch below |
+| speech Whisper was unsure of (`/g1/stt/unsure`) | a question | A movement command: "Did you say: move forward? Please answer yes or no."; the robot moves only after a clearly heard yes within 30 s. An unsure stop stops at once. Anything else: "Please say that again." |
 | scene questions ("what do you see", "co widzisz") | camera question: VLM describes, then the LLM answers from that description | Needs the VLM node; see the model lease below |
 | any other short sentence that starts like a movement ("move across", "come back", "turn laughed") | spoken hint, no movement | "I did not understand that movement. You can say turn left, or step back, for example." Idioms ("go on", "turn the volume down") are chat. Needs `movement_skills` and `g1_navigation_ai` |
 

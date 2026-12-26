@@ -1060,6 +1060,11 @@ _MOVE_IDIOM = re.compile(
     r'|volume|music|light|lights|sound|dalej|głośniej|ciszej)\b'
     r'|^' + _MOVE_POLITE + r'go ahead\b')
 _MOVE_MAX_WORDS = 8
+# "Rotate 100 degrees to the right and move across": longer, with a second verb after "and".
+_MOVE_AGAIN = re.compile(
+    r'\b(?:and|then|i|potem)(?: then| potem)? (?:walk|move|turn|rotate|spin|step|go'
+    r'|idź|idz|przejdź|przejdz|obróć|obroc|odwróć|odwroc|skręć|skrec|cofnij)\b')
+_MOVE_MAX_WORDS_COMBINED = 16
 
 
 def sounds_like_movement(text):
@@ -1071,7 +1076,8 @@ def sounds_like_movement(text):
     """
     words = re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text or '').lower())
     sentence = ' '.join(words)
-    return (len(words) <= _MOVE_MAX_WORDS
+    longest = _MOVE_MAX_WORDS_COMBINED if _MOVE_AGAIN.search(sentence) else _MOVE_MAX_WORDS
+    return (len(words) <= longest
             and not set(words) & _NON_TARGET_WORDS
             and bool(_MOVE_START.search(sentence))
             and not _MOVE_IDIOM.search(sentence))

@@ -11,7 +11,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from g1_voice.refusals import refusal_phrase, UNKNOWN  # noqa: E402
 from g1_voice.voice_actions import (  # noqa: E402
-    SkillDispatcher, unclear_movement_phrase, VisionOrchestrator, skill_phrase)
+    confirm_phrase, SkillDispatcher, skill_phrase, unclear_movement_phrase, UnsureSpeech,
+    VisionOrchestrator, yes_or_no)
 
 
 class Future:
@@ -537,12 +538,60 @@ def test_a_way_cut_short_is_announced_with_its_real_length():
         ('en', 'Walking 0.3 meters back.')]
 
 
+PLAN = {'skill': 'plan', 'args': {'steps': [
+    {'skill': 'turn', 'args': {'degrees': -100.0}},
+    {'skill': 'walk', 'args': {'forward_m': 1.0, 'left_m': 0.0}}]}}
+
+
+def test_a_combined_command_is_announced_whole_and_once():
+    ports = FakePorts()
+    skills = SkillDispatcher(ports)
+    skills.request(PLAN, 'en', 'p')
+    assert ports.skills == [dict(PLAN, id='p')]
+    for step in ('step 1 of 2: turning -100 degrees', 'step 2 of 2: walking 1.0 m'):
+        skills.on_status(json.dumps({'id': 'p', 'skill': 'plan', 'state': 'accepted',
+                                     'message': step, 'args': PLAN['args']}))
+    assert ports.replies == [('en', 'Turning right 100 degrees, then walking 1 meter forward.')]
+    assert skill_phrase(PLAN, 'pl') == \
+        'Obracam się w prawo o 100 stopni, potem idę 1 m do przodu.'
+    skills.on_status(json.dumps({
+        'id': 'p', 'skill': 'plan', 'state': 'failed',
+        'message': 'step 2 of 2: stopped after 0.4 of 1.0 m: lidar: obstacle 0.15 m from the '
+                   'body toward 0 deg'}))
+    assert ports.replies[-1] == ('en', 'Step 2 did not work. I stopped after 0.4 meters. '
+                                       'Something is too close in front of me.')
+
+
+def test_a_step_cut_short_is_announced():
+    ports = FakePorts()
+    skills = SkillDispatcher(ports)
+    skills.request(PLAN, 'en', 'p')
+    args = {'steps': [PLAN['args']['steps'][0],
+                      {'skill': 'walk_back', 'args': {'distance_m': 0.5, 'asked_m': 2.0}}]}
+    skills.on_status(json.dumps({'id': 'p', 'skill': 'plan', 'state': 'accepted',
+                                 'message': '', 'args': args}))
+    assert ports.replies == [('en', 'I can go 0.5 meters that way at a time. '
+                                    'Turning right 100 degrees, then walking 0.5 meters back.')]
+
+
+def test_no_end_of_an_announced_plan_is_a_command():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    back = {'skill': 'walk_back', 'args': {'distance_m': 0.5}}
+    side = {'skill': 'walk_side', 'args': {'left_m': 0.5}}
+    around = {'skill': 'turn', 'args': {'degrees': 180.0}}
+    for steps in (PLAN['args']['steps'], [back, around], [around, side], [side, back]):
+        for language in ('en', 'pl'):
+            words = skill_phrase({'skill': 'plan', 'args': {'steps': steps}}, language).split()
+            for start in range(len(words)):
+                assert parse(' '.join(words[start:])) is None, words[start:]
+
+
 # Messages as the skill server, the safety supervisor and the approach node write them
 # -> a part of what Aletta says.
 MONITOR = 'autonomy stopped (/approach_safety_monitor): '
 STOP = 'obstacle stop (/approach_safety_monitor): '
 REFUSALS = [
-    (MONITOR + 'floor 0.35 m ahead gives no depth (a hole, or a plain floor)', 'see the floor'),
+    (MONITOR + 'something low 0.30 m ahead', 'in the way'),
     (STOP + 'safe distance violation: 0.35 m < 0.40 m', 'in the way'),
     (STOP + 'safe distance violation: 0.35 m < 0.40 m; step back first', 'more room'),
     (STOP + 'the floor ends 0.40 m ahead', 'seems to end'),
@@ -579,6 +628,10 @@ REFUSALS = [
     ('the robot did not turn in 5 s: the emergency stop is latched', 'emergency stop is on'),
     ('turned only 40 of 90 degrees in 20 s', 'finish the turn'),
     ('turn of 270 degrees is over the 180 degree limit', 'too large'),
+    ('step 2 of 2: the robot is not armed', 'Step 2 did not work. I am not armed'),
+    ('a plan of 6 steps is over the 5 step limit', 'too many steps'),
+    ('lidar shield: something 0.08 m from the body toward 60 deg; the other way is free',
+     'other side'),
     ('walking back 0.10 m is too short (at least 0.2 m)', 'too small'),
     ('no fresh odometry (is odom_bridge running?)', 'my position'),
     ('it is too dark for the camera, turn on a light', 'too dark'),
@@ -627,3 +680,83 @@ def test_the_original_reason_stays_in_the_log():
     skills.on_status(status('a', 'failed', REFUSALS[0][0]))
     assert 'approach_safety_monitor' not in ports.replies[-1][1]
     assert any(REFUSALS[0][0] in str(line) for line in ports.logs)
+
+
+# ------------------------------------------------------------- unsure speech
+def make_unsure():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    ports = FakePorts()
+    ports.moves, ports.stops = [], []
+    return ports, UnsureSpeech(
+        ports, parse, lambda skill, language, request_id: ports.moves.append(skill),
+        lambda language, request_id: ports.stops.append(request_id))
+
+
+FORWARD = {'skill': 'walk', 'args': {'forward_m': 1.0, 'left_m': 0.0}}
+
+
+def test_an_unsure_movement_is_asked_and_done_only_after_yes():
+    ports, unsure = make_unsure()
+    unsure.on_unsure('Move forward.', 'en', 'a')          # 2026-12-26, dropped in silence
+    assert ports.replies == [('en', 'Did you say: move forward? Please answer yes or no.')]
+    assert ports.moves == []
+    assert unsure.on_transcript('Yes, please.', 'b')
+    assert ports.moves == [FORWARD]
+    assert not unsure.on_transcript('Yes.', 'c')          # once
+    assert ports.moves == [FORWARD]
+
+
+def test_no_silence_and_other_sentences_do_not_move():
+    ports, unsure = make_unsure()
+    unsure.on_unsure('Move forward.', 'en', 'a')
+    assert unsure.on_transcript('No.', 'b')
+    assert 'stay here' in ports.replies[-1][1]
+    unsure.on_unsure('Move forward.', 'en', 'c')
+    ports.time += 31.0
+    assert not unsure.on_transcript('Yes.', 'd')          # too late
+    unsure.on_unsure('Move forward.', 'en', 'e')
+    assert not unsure.on_transcript('Turn left.', 'f')    # a new command: handled as usual
+    assert not unsure.on_transcript('Yes.', 'g')
+    assert ports.moves == []
+
+
+def test_an_unsure_yes_is_not_a_yes_but_keeps_the_question():
+    ports, unsure = make_unsure()
+    unsure.on_unsure('Move forward.', 'en', 'a')
+    unsure.on_unsure('Yes.', 'en', 'b')
+    assert ports.replies[-1] == ('en', 'Please say that again.') and ports.moves == []
+    assert unsure.on_transcript('Yes.', 'c') and ports.moves == [FORWARD]
+
+
+def test_an_unsure_stop_stops_at_once():
+    ports, unsure = make_unsure()
+    unsure.on_unsure('Move forward.', 'en', 'a')
+    unsure.on_unsure('Stop!', 'en', 'b')
+    assert ports.stops == ['b'] and unsure.asked is None
+
+
+def test_other_unsure_speech_is_asked_again():
+    ports, unsure = make_unsure()
+    unsure.on_unsure('Follow-up.', 'en', 'a')
+    unsure.on_unsure('Dzięki za uwagę.', 'pl', 'b')
+    assert ports.replies == [('en', 'Please say that again.'), ('pl', 'Proszę powtórzyć.')]
+
+
+@pytest.mark.parametrize('text, answer', [
+    ('Yes.', True), ('Yeah, do it.', True), ('Tak, proszę.', True), ('No, thank you.', False),
+    ('Nie.', False), ('Yes or no.', None), ('Right.', None), ('Okay.', None), ('Thank you.', None),
+    ('Yes, but later.', None), ('', None)])
+def test_yes_or_no(text, answer):
+    assert yes_or_no(text) is answer
+
+
+def test_her_own_question_neither_moves_the_robot_nor_answers_itself():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    for said, language in (('Aletta, move forward.', 'en'), ('Turn right and move forward', 'en'),
+                           ('Cofnij się.', 'pl')):
+        phrase = confirm_phrase(said, language)
+        assert 'aletta' not in phrase.lower()             # not her wake word either
+        words = phrase.split()
+        for start in range(len(words)):
+            end = ' '.join(words[start:])
+            assert parse(end) is None and yes_or_no(end) is not True, end

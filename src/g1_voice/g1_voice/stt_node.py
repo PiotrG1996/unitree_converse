@@ -173,6 +173,10 @@ class STTNode(Node):
         # Whisper's combined rule: a likely-silent segment must also be confident.
         self.noisy_no_speech_prob = p('noisy_no_speech_prob', 0.5)
         self.noisy_min_avg_logprob = p('noisy_min_avg_logprob', -0.7)
+        # Turns in a row that may be answered with a question instead of silence
+        # when Whisper was unsure (robot_state_node asks); then they are empty turns.
+        self.max_unsure_replies = p('max_unsure_replies', 3)
+        self._unsure_replies = 0
         self.beam_size = p('beam_size', 5)
         # Audio kept before a turn starts, and how far a wake-started turn
         # looks back: the detection comes 0.3-1.0 s after "Aletta" (later when
@@ -271,6 +275,8 @@ class STTNode(Node):
 
         self.transcript_pub = self.create_publisher(
             String, '/g1/stt/transcript', 10)
+        # What was said when Whisper was unsure of it: to ask about, never to act on.
+        self.unsure_pub = self.create_publisher(String, '/g1/stt/unsure', 10)
         self.status_pub = self.create_publisher(String, '/g1/stt/status', 10)
         self.create_subscription(Bool, '/g1/voice/trigger', self._on_trigger, 10)
         self.create_subscription(
@@ -335,6 +341,7 @@ class STTNode(Node):
         if msg.data:
             self.continuous_mode = True
             self._session_language = None
+            self._unsure_replies = 0
             if (time.monotonic() - self._ignored_trigger_at < 2.0
                     and not self._busy):
                 self._ignored_trigger_at = -1e9
@@ -540,9 +547,20 @@ class STTNode(Node):
             verdict = 'aborted'
         else:
             verdict = 'published'
-        self._dump_turn(full_audio, segments, language, verdict, text, cut)
+        unsure = ' '.join(t for score, t in dropped if score <= self.max_no_speech_prob).strip()
+        if verdict == 'empty' and self._ask_about(unsure, language):
+            verdict = 'unsure'
+        self._dump_turn(full_audio, segments, language, verdict, text or unsure, cut)
+        if verdict == 'unsure':
+            self._unsure_replies += 1
+            # Like a transcript, the turn is answered: do not listen until then,
+            # but no longer than 10 s should the answer never come.
+            self._awaiting_reply_since = time.monotonic() - self.reply_timeout + 10.0
+            self.unsure_pub.publish(String(data=tag_language(unsure, language)))
+            return True
         if verdict != 'published':
             return False
+        self._unsure_replies = 0
 
         self.get_logger().info('Transcript [{}]: "{}"'.format(language, text))
         if self.continuous_mode:
@@ -550,6 +568,13 @@ class STTNode(Node):
         self._awaiting_reply_since = time.monotonic()
         self.transcript_pub.publish(String(data=tag_language(text, language)))
         return True
+
+    def _ask_about(self, text, language):
+        """Return whether to answer an unsure turn instead of ignoring it."""
+        return (bool(text) and not self._unitree_mode and not self._abort
+                and self._unsure_replies < self.max_unsure_replies
+                and not looks_like_noise(text) and not is_only_name(text)
+                and not echoes_prompt(text, self.prompts.get(language)))
 
     def _dump_turn(self, audio, segments, language, verdict, text, cut=None, keep=50):
         """Save the turn's raw audio and decode details (debug_audio_dir)."""

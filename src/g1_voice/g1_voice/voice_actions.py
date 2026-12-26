@@ -11,13 +11,16 @@ cannot hold both). Only one of them may hold the lease at a time.
 """
 
 import json
+import re
+import unicodedata
 import uuid
 
-from g1_voice.logic import build_vlm_analysis_prompt
+from g1_voice.logic import build_vlm_analysis_prompt, is_movement_stop
 from g1_voice.refusals import refusal_phrase
 
 VLM_PHASE_TIMEOUT_SEC = 120.0   # every phase but 'query' (which has its own limit)
 SKILL_REPLY_TIMEOUT_SEC = 3.0   # the skill server did not answer at all
+CONFIRM_TIMEOUT_SEC = 30.0      # to answer "Did you say: ...?", from when it is asked
 
 
 class Ports:
@@ -44,6 +47,10 @@ class Ports:
 def skill_phrase(skill, language):
     """Return what Aletta says when a walk / turn command is sent (before it is carried out)."""
     args = skill['args']
+    if skill['skill'] == 'plan':
+        phrases = [skill_phrase(step, language).rstrip('.') for step in args['steps']]
+        return _say(language, ', then ', ', potem ').join(
+            phrases[:1] + [phrase[0].lower() + phrase[1:] for phrase in phrases[1:]]) + '.'
     if skill['skill'] == 'find_object':
         return _say(language, 'Looking for: {}.'.format(args['name']),
                     'Szukam: {}.'.format(args['name']))
@@ -83,9 +90,13 @@ def accepted_phrase(status, language, phrase):
     The skill server cuts a way short and then sends args with asked_m.
     """
     args = status.get('args')
-    if not isinstance(args, dict) or 'asked_m' not in args:
+    if not isinstance(args, dict):
         return phrase
-    dist = args.get('distance_m', abs(args.get('left_m', 0.0)))
+    steps = args.get('steps') if status.get('skill') == 'plan' else [{'args': args}]
+    cut = [step['args'] for step in steps or [] if 'asked_m' in step['args']]
+    if not cut:
+        return phrase
+    dist = cut[0].get('distance_m', abs(cut[0].get('left_m', 0.0)))
     return _say(language, 'I can go {:g} meters that way at a time. '.format(dist),
                 'W tę stronę mogę iść po {} m. '.format(('%g' % dist).replace('.', ','))
                 ) + skill_phrase({'skill': status.get('skill'), 'args': args}, language)
@@ -163,6 +174,87 @@ class SkillDispatcher:
                 self.ports.reply(language, _say(
                     language, 'Movement is not available right now.',
                     'Ruch nie jest teraz dostępny.'))
+
+
+_YES = frozenset((
+    'yes', 'yeah', 'yep', 'yup', 'correct', 'exactly',
+    'tak', 'zgadza', 'dokładnie', 'dokladnie', 'potwierdzam'))
+_NO = frozenset(('no', 'nope', 'nah', 'nie'))
+_ANSWER_FILLER = frozenset((
+    'aletta', 'please', 'that', 'is', 'it', 'do', 'i', 'did', 'said', 'sure', 'ok', 'okay',
+    'thanks', 'thank', 'you', 'proszę', 'prosze', 'się', 'sie', 'to', 'zrób', 'zrob'))
+
+
+def yes_or_no(text):
+    """Return True for a plain yes, False for a plain no, None for anything else."""
+    words = set(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text or '').lower()))
+    yes, no = bool(words & _YES), bool(words & _NO)
+    if yes == no or words - _YES - _NO - _ANSWER_FILLER:
+        return None
+    return yes
+
+
+def confirm_phrase(text, language):
+    """
+    Return the question about a movement command that was heard badly.
+
+    It does not end in the command: if the microphone caught the end of it, the
+    robot would answer itself (test_voice_actions checks this).
+    """
+    said = re.sub(r'^\W*aletta\b', '', text, flags=re.IGNORECASE).strip(' .,;:!?')
+    said = said[:1].lower() + said[1:]
+    return _say(language, 'Did you say: {}? Please answer yes or no.'.format(said),
+                'Czy to było: {}? Odpowiedz tak albo nie.'.format(said))
+
+
+class UnsureSpeech:
+    """
+    Answers to speech Whisper was unsure of; it never moves the robot by itself.
+
+    A movement command is asked back and done only after a clearly heard yes.
+    A stop is done at once. For anything else she asks to hear it again.
+    """
+
+    def __init__(self, ports, parse, request, stop):
+        """``parse(text)`` -> skill or None; ``request(skill, language, id)``; ``stop(...)``."""
+        self.ports, self.parse, self.request, self.stop = ports, parse, request, stop
+        self.asked = None        # (skill, language, time) waiting for a yes
+
+    def on_unsure(self, text, language, request_id):
+        """Handle a turn that Whisper was unsure of. It always gets a spoken answer."""
+        if is_movement_stop(text):
+            self.asked = None
+            self.stop(language, request_id)
+            return
+        skill = self.parse(text)
+        if skill is not None and skill['skill'] != 'stop':
+            self.asked = (skill, language, self.ports.now())
+            self.ports.event(request_id, 'aletta_stt', 'skill_request', 'asked', text)
+            self.ports.reply(language, confirm_phrase(text, language))
+            return
+        # A badly heard yes is not a yes; the question stays open.
+        self.ports.reply(language, _say(
+            language, 'Please say that again.', 'Proszę powtórzyć.'))
+
+    def on_transcript(self, text, request_id):
+        """
+        Return True if this clearly heard turn answers the question.
+
+        Anything but a plain yes or no drops the question and is handled as usual.
+        """
+        asked, self.asked = self.asked, None
+        if asked is None or self.ports.now() - asked[2] > CONFIRM_TIMEOUT_SEC:
+            return False
+        skill, language, _ = asked
+        answer = yes_or_no(text)
+        if answer is None:
+            return False
+        if answer:
+            self.request(skill, language, request_id)
+        else:
+            self.ports.reply(language, _say(
+                language, 'Okay, I will stay here.', 'Dobrze, zostaję tutaj.'))
+        return True
 
 
 class VisionOrchestrator:

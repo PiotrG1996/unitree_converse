@@ -82,9 +82,6 @@ REASONS = [(re.compile(pattern), say) for pattern, say in (
       'Nie mam danych z mojego ciała, więc się nie ruszę.')),
     (r'too dark', ('It is too dark for my camera. Please switch on a light.',
                    'Jest za ciemno dla mojej kamery. Proszę włączyć światło.')),
-    (r'gives no depth',
-     ('I cannot see the floor in front of my feet. Please check it and confirm it in the cockpit.',
-      'Nie widzę podłogi przed stopami. Proszę ją sprawdzić i potwierdzić w kokpicie.')),
     (r'floor ends',
      ('The floor seems to end in front of me.', 'Podłoga przede mną chyba się kończy.')),
     (r'floor ahead not visible',
@@ -109,6 +106,8 @@ REASONS = [(re.compile(pattern), say) for pattern, say in (
      ('I was drifting off course, so I stopped.',
       'Znosiło mnie z kursu, więc ruch został przerwany.')),
     (r'over the ([\d.]+) m limit', _too_far),
+    (r'step limit', ('Those are too many steps at once. I can do five.',
+                     'To za dużo kroków naraz. Mogę wykonać pięć.')),
     (r'degree limit', ('That turn is too large for me.', 'Ten obrót jest dla mnie za duży.')),
     (r'too short|too small',
      ('That movement is too small for me.', 'Ten ruch jest dla mnie za mały.')),
@@ -132,11 +131,16 @@ def refusal_phrase(message, language):
     message = str(message or '')
     english = language == 'en'
     before = ''
+    step = re.match(r'step (\d+) of \d+: ', message)      # of a combined command
+    if step:
+        message = message[step.end():]
+        before = ('Step {} did not work. ' if english
+                  else 'Krok {} się nie udał. ').format(step.group(1))
     stopped = re.match(r'stopped after ([\d.]+) of [\d.]+ m', message)
     if stopped and float(stopped.group(1)) >= 0.1:
         dist = stopped.group(1)
-        before = ('I stopped after {} meters. '.format(dist) if english
-                  else 'Zatrzymałam się po {} m. '.format(dist.replace('.', ',')))
+        before += ('I stopped after {} meters. '.format(dist) if english
+                   else 'Zatrzymałam się po {} m. '.format(dist.replace('.', ',')))
     for pattern, say in REASONS:
         match = pattern.search(message)
         if match:
@@ -145,7 +149,10 @@ def refusal_phrase(message, language):
     else:
         phrases = UNKNOWN
     after = ''
-    if 'step back first' in message:
+    if 'the other way is free' in message:
+        after = (' I still have room on the other side.' if english
+                 else ' Po drugiej stronie mam jeszcze miejsce.')
+    elif 'step back first' in message:
         after = (' I need more room before I can do that.' if english
                  else ' Potrzebuję najpierw więcej miejsca.')
     return before + phrases[0 if english else 1] + after
