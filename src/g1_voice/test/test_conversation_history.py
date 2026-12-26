@@ -23,7 +23,7 @@ class ConversationHistoryTest(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_persists_both_assistants_and_returns_chronological_json(self):
-        history = ConversationHistory(self.path, max_records=5)
+        history = ConversationHistory(self.path, max_records=5, retention_days=0)
         try:
             history.add('2026-12-12T20:00:00Z', 'unitree_gpt', 'unknown',
                         'unitree', 'Unitree text')
@@ -127,7 +127,7 @@ class StorageTest(unittest.TestCase):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, 'w') as handle:
             handle.write('{"conversation_events": {"1": {"content": ')   # cut off mid-write
-        history = ConversationHistory(self.path)
+        history = ConversationHistory(self.path, retention_days=0)
         try:
             self.assertIsNotNone(history.recovered_from)
             self.assertTrue(os.path.exists(history.recovered_from))
@@ -138,7 +138,7 @@ class StorageTest(unittest.TestCase):
             history.close()
 
     def test_failed_write_leaves_the_previous_history_intact(self):
-        history = ConversationHistory(self.path)
+        history = ConversationHistory(self.path, retention_days=0)
         try:
             history.add('2026-12-12T20:00:00Z', 'aletta_stt', 'user', 'aletta', 'first')
             with mock.patch('os.replace', side_effect=OSError('disk full')):
@@ -146,7 +146,7 @@ class StorageTest(unittest.TestCase):
                     history.add('2026-12-12T20:00:01Z', 'aletta_stt', 'user', 'aletta', 'lost')
         finally:
             history.close()
-        reopened = ConversationHistory(self.path)
+        reopened = ConversationHistory(self.path, retention_days=0)
         try:
             self.assertEqual([e['content'] for e in reopened.recent()], ['first'])
             self.assertEqual(
@@ -156,7 +156,7 @@ class StorageTest(unittest.TestCase):
             reopened.close()
 
     def test_unicode_survives(self):
-        history = ConversationHistory(self.path)
+        history = ConversationHistory(self.path, retention_days=0)
         try:
             history.add('2026-12-12T20:00:00Z', 'aletta_stt', 'user', 'aletta',
                         'Zażółć gęślą jaźń')
