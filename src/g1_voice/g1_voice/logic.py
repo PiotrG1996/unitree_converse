@@ -687,17 +687,24 @@ class AssistantArbiter:
       it is only logged, never used to decide.
     * ``leave``: Aletta always; Unitree's service is never touched.
 
+    ``online_default`` (``auto`` only) is who answers online until F1 or the
+    cockpit chooses, after every start and every offline spell: ``unitree``,
+    or ``aletta``, which leaves Unitree's assistant one F1 press away.
+
     ``gpt_running`` follows ``/gpt_state``, which stops within
     ``gpt_timeout`` s of the service being switched off.
     Not thread-safe: callers serialize access.
     """
 
     def __init__(self, policy='off', online_stable=10.0, network_timeout=30.0,
-                 gpt_timeout=12.0, clock=time.monotonic):
+                 gpt_timeout=12.0, clock=time.monotonic, online_default='unitree'):
         if policy not in ASSISTANT_POLICIES:
             raise ValueError('unitree_assistant must be one of {}'.format(
                 ', '.join(ASSISTANT_POLICIES)))
+        if online_default not in ('unitree', 'aletta'):
+            raise ValueError('online_default must be unitree or aletta')
         self.policy = policy
+        self.default_aletta = online_default == 'aletta'
         self.online_stable = online_stable
         self.network_timeout = network_timeout
         self.gpt_timeout = gpt_timeout
@@ -709,7 +716,7 @@ class AssistantArbiter:
         self.session_open = False
         self._mode = 'aletta'
         self._started = clock()
-        self.forced_aletta = False  # online, switched to Aletta with F1
+        self.forced_aletta = self.default_aletta  # online: Aletta chosen (default, F1, cockpit)
 
     def on_network(self, online):
         now = self.clock()
@@ -741,7 +748,7 @@ class AssistantArbiter:
     def mode(self):
         """'aletta' or 'unitree': an open Aletta session or F1 means Aletta."""
         if self.network() == 'offline':
-            self.forced_aletta = False  # back online -> Unitree by default
+            self.forced_aletta = self.default_aletta  # back online -> the default again
         if (self.policy != 'auto' or not self.online() or self.session_open
                 or self.forced_aletta):
             self._mode = 'aletta'
@@ -804,9 +811,14 @@ def needs_gpt_switch(wanted, running, acknowledged):
     does not publish /gpt_state reliably. An acknowledgement of the same
     desired state suppresses redundant retries; sparse or stale status is not
     a reason to toggle a service that just accepted ON/OFF.
+
+    OFF is sent until it is acknowledged, also when no /gpt_state shows the
+    service running: the reports can be a minute apart, and until then both
+    assistants would answer.
     """
-    return (wanted is not None and wanted != running
-            and acknowledged != wanted)
+    if wanted is None or acknowledged == wanted:
+        return False
+    return not wanted or not running
 
 
 # --------------------------------------------------------------------------

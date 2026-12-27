@@ -477,10 +477,10 @@ class UnitreeStatusParseTest(unittest.TestCase):
 
 class AssistantArbiterTest(unittest.TestCase):
 
-    def make(self, policy):
+    def make(self, policy, **kw):
         self.clock = FakeClock()
         return AssistantArbiter(policy, online_stable=10.0, network_timeout=30.0,
-                                gpt_timeout=12.0, clock=self.clock)
+                                gpt_timeout=12.0, clock=self.clock, **kw)
 
     def test_off_keeps_gpt_off_even_online(self):
         a = self.make('off')
@@ -653,12 +653,57 @@ class AssistantArbiterTest(unittest.TestCase):
         a.on_network(True)
         self.assertEqual(a.mode(), 'unitree')          # online again: Unitree default
 
+    def test_aletta_by_default_from_start_to_online(self):
+        # 27 Dec 2026: a restart handed over to Unitree and "Aletta" was ignored.
+        a = self.make('auto', online_default='aletta')
+        for _ in range(4):
+            self.assertEqual(a.mode(), 'aletta')
+            self.assertFalse(a.wanted_gpt())          # off at once, not None
+            a.on_network(True)
+            self.clock.now += 8
+        self.assertTrue(a.online())
+        self.assertEqual(a.select(True), 'already')
+
+    def test_aletta_by_default_f1_and_cockpit_still_reach_unitree(self):
+        for choose in (lambda a: a.toggle(), lambda a: a.select(False)):
+            a = self.make('auto', online_default='aletta')
+            a.on_network(True)
+            self.clock.now += 20
+            self.assertIn(choose(a), ('unitree', 'switch'))
+            self.assertEqual(a.mode(), 'unitree')
+            self.assertTrue(a.wanted_gpt())
+            self.assertEqual(a.toggle(), 'aletta')
+            self.assertFalse(a.wanted_gpt())
+
+    def test_aletta_by_default_again_after_offline(self):
+        a = self.make('auto', online_default='aletta')
+        a.on_network(True)
+        self.clock.now += 20
+        a.toggle()
+        self.assertEqual(a.mode(), 'unitree')
+        a.on_network(False)
+        self.assertEqual(a.mode(), 'aletta')
+        a.on_network(True)
+        self.clock.now += 20
+        a.on_network(True)
+        self.assertEqual(a.mode(), 'aletta')
+
+    def test_bad_online_default(self):
+        with self.assertRaises(ValueError):
+            self.make('auto', online_default='maybe')
+
     def test_bad_policy(self):
         with self.assertRaises(ValueError):
             AssistantArbiter('maybe')
 
 
 class GptSwitchDecisionTest(unittest.TestCase):
+
+    def test_off_does_not_wait_for_a_report(self):
+        self.assertTrue(needs_gpt_switch(False, False, None))   # just started
+        self.assertTrue(needs_gpt_switch(False, False, True))   # F1, reports sparse
+        self.assertFalse(needs_gpt_switch(False, False, False))
+        self.assertFalse(needs_gpt_switch(None, True, None))
 
     def test_ack_suppresses_retries_when_heartbeat_stays_sparse(self):
         self.assertTrue(needs_gpt_switch(True, False, None))

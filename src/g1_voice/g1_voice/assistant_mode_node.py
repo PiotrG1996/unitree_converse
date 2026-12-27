@@ -13,6 +13,8 @@ with both active a question gets two answers. This node decides who answers
   again when going offline; Whisper stays loaded for an instant switch. Unitree's assistant
   then does everything (its ASR, cloud GPT, its English voice through the
   robot's audio_player_service); Aletta stays silent.
+  ``online_default: aletta`` keeps Aletta online too, until F1 or the cockpit
+  chooses Unitree's assistant (until the next start or offline spell).
 * ``leave``: Aletta only; ``chat_go`` is never touched.
 
 The mode is published latched on /g1/voice/assistant_mode (``aletta`` or
@@ -58,7 +60,8 @@ class AssistantModeNode(Node):
         self.arbiter = AssistantArbiter(
             policy=policy, online_stable=p('online_stable_sec', 10.0),
             network_timeout=p('network_timeout_sec', 30.0),
-            gpt_timeout=p('gpt_state_timeout_sec', 12.0))
+            gpt_timeout=p('gpt_state_timeout_sec', 12.0),
+            online_default=p('online_default', 'unitree'))
         # Free the Jetson while Unitree's GPT answers: unload the Ollama model
         # online (~2-3 GB), load it again when Aletta is needed. '' = off.
         self.ollama_url = p('ollama_url', 'http://localhost:11434/api/generate')
@@ -109,8 +112,9 @@ class AssistantModeNode(Node):
         self.create_subscription(Request, '/api/gpt/request', self._on_gpt_request, best)
         self.create_timer(p('check_interval_sec', 2.0), self._tick)
         self.create_timer(5.0, self._check_gpt_heartbeat)
-        self.get_logger().info('Unitree GPT assistant policy: {} (service {})'.format(
-            policy, self.service))
+        self.get_logger().info(
+            'Unitree GPT assistant policy: {} (service {}, online default {})'.format(
+                policy, self.service, 'aletta' if self.arbiter.default_aletta else 'unitree'))
         self._tick()
 
     def _declare(self, name, default):
@@ -297,7 +301,7 @@ class AssistantModeNode(Node):
                 if self.arbiter.network() == 'offline':
                     reason = ' (robot offline)'
                 elif self.arbiter.forced_aletta:
-                    reason = ' (F1)'
+                    reason = ' (default)' if self.arbiter.default_aletta else ' (chosen)'
             self.get_logger().info('Assistant mode: {}{}'.format(
                 'Unitree GPT (robot online)' if mode == 'unitree' else 'Aletta', reason))
             if self.unload_llm_online and self.ollama_url and self.arbiter.policy == 'auto':

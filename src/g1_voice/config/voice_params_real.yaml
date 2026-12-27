@@ -125,9 +125,12 @@
   ros__parameters:
     # Unitree's built-in cloud GPT assistant (service chat_go, male English voice):
     #   "off"   Aletta only; chat_go is switched off and kept off (default)
-    #   "auto"  Unitree's assistant while the robot reports internet, Aletta offline
+    #   "auto"  both, online: online_default first, F1 switches; offline: Aletta
     #   "leave" Aletta only; chat_go is never touched (both may answer)
-    unitree_assistant: "auto"   # robot on Wi-Fi: official Unitree GPT (English); offline: Aletta
+    unitree_assistant: "auto"   # Unitree GPT available online with F1 (see online_default); offline: Aletta
+    online_default: "aletta"    # auto, online: who answers after a start or an offline spell, until
+                                # F1 or the cockpit chooses: "aletta" or "unitree". With "aletta" the
+                                # head-camera VLM stays paused (they share the GPU)
     unload_llm_online: true     # unload Ollama's model while Unitree answers (frees ~2-3 GB)
     online_stable_sec: 10.0   # auto: robot online this long before handing over
     network_timeout_sec: 30.0 # auto: no /public_network_status this long = offline

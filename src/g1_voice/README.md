@@ -5,8 +5,8 @@ without internet:
 
 | Robot state | Who answers | Runs on |
 |-------------|-------------|---------|
-| **Online** (the G1 reports Wi-Fi/internet) | The **official Unitree GPT** (`chat_go`): its ASR, cloud LLM, male English voice and gestures | The robot's own computer; the Jetson pipeline idles and its LLM is unloaded |
-| **Offline**, or **F1** pressed while online | **Aletta**: wake word, Whisper, Ollama llama3.2, Piper (English and Polish, female voices) | The Jetson Orin NX, fully offline |
+| **Online**, after **F1** (or the cockpit) chose it | The **official Unitree GPT** (`chat_go`): its ASR, cloud LLM, male English voice and gestures | The robot's own computer; the Jetson pipeline idles and its LLM is unloaded |
+| **After every start**, online or offline (`online_default: aletta`) | **Aletta**: wake word, Whisper, Ollama llama3.2, Piper (English and Polish, female voices) | The Jetson Orin NX, fully offline |
 
 `assistant_mode_node` decides between the two, `wake_word_node` -> `stt_node` ->
 `robot_state_node` -> `llm_node` (from [bob_llm](../bob_llm)) -> `tts_node` form
@@ -267,6 +267,7 @@ that run on their code defaults:
 | robot_state_node | `movement_skills` | `true` | Send walk / turn / stop phrases to the skill server instead of the LLM (needs `g1_navigation_ai`) |
 | robot_state_node | `approach_dry_run` | `true` | Voice approach goals only plan; set `false` to let the robot move (after testing `approach.launch.py`) |
 | robot_state_node | `llm_warmup_url`, `llm_warmup_model` | Ollama `/api/generate`, `llama3.2` | LLM warm-up at start (`""` URL = off) |
+| assistant_mode_node | `online_default` | `unitree` (robot config: `aletta`) | Who answers online until F1 or the cockpit chooses |
 | assistant_mode_node | `gpt_service_name` | `chat_go` | Robot service of the Unitree GPT |
 | assistant_mode_node | `check_interval_sec` | 2.0 | Decision tick |
 | assistant_mode_node | `gpt_state_timeout_sec` | 12.0 | Treat `/gpt_state` as stale after this; successful acknowledgements suppress redundant retries |

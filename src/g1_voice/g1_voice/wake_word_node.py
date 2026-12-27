@@ -186,8 +186,9 @@ class WakeWordNode(Node):
     def _on_wake(self, score, detected_at):
         with self._lock:
             if self._unitree_mode and not self.takeover_from_unitree:
-                self.get_logger().debug(
-                    'Aletta ({:.2f}) ignored: Unitree GPT answers while online'.format(score))
+                self.get_logger().info(
+                    'Aletta ({:.2f}) ignored: Unitree GPT is chosen, '
+                    'F1 or the cockpit switches to Aletta'.format(score))
                 return
             session = self.session
             if session.is_open:

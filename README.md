@@ -4,23 +4,23 @@ Spoken conversation for the **Unitree G1** humanoid, with and without internet:
 
 | Robot state | Who answers | Where it runs |
 |-------------|-------------|---------------|
-| **Online** (the G1 reports Wi-Fi/internet) | The **official Unitree GPT**: its own speech recognition, cloud LLM, male English voice and gestures | The robot's own computer; the Jetson pipeline idles and frees its LLM |
-| **Offline**, or **F1** pressed while online | **Aletta**: wake word, Whisper speech recognition, Ollama llama3.2, Piper voices, in English and Polish | Fully offline on the G1's Jetson Orin NX |
+| **Online**, after **F1** (or the cockpit) chose it | The **official Unitree GPT**: its own speech recognition, cloud LLM, male English voice and gestures | The robot's own computer; the Jetson pipeline idles and frees its LLM |
+| **After every start**, online or offline | **Aletta**: wake word, Whisper speech recognition, Ollama llama3.2, Piper voices, in English and Polish | Fully offline on the G1's Jetson Orin NX |
 
 Everything is one ROS 2 package, [`g1_voice`](src/g1_voice) (node, topic and
 parameter reference in its [README](src/g1_voice/README.md)), plus the
 [`bob_llm`](src/bob_llm) LLM node and the
 [wake-word training kit](src/wakeword_training) as submodules.
 
-**Online (Unitree GPT):**
+**After F1, online (Unitree GPT):**
 - Say **"Hey, robot, ..."**; it then answers follow-ups without the phrase.
-  "Aletta" is ignored, so false wakes can't interrupt it.
+  "Aletta" is ignored (and logged), so false wakes can't interrupt it.
 - **F1** switches to Aletta: "Switching to Aletta, one moment, please." ... ~5 s
   while the LLM loads ... "Aletta is ready. How can I help you?", then just talk.
   The next **F1** switches back to the Unitree GPT (~3 s plus a few seconds of
   its own start-up). Presses during a switch get "Still switching...".
 
-**Offline, or after F1 (Aletta):**
+**By default (Aletta):**
 - **Say "Aletta"**: opens a conversation session. Turns chain automatically
   until you press START, 4 turns in a row produce no transcript, or 5 minutes
   pass. Inside a session you don't need to say "Aletta" again; if you do, the
@@ -406,6 +406,7 @@ node defaults live in the source. The most important ones:
 | wake_word_node | `max_empty_turns`, `session_max_duration_sec` | 4, 300 | Session limits |
 | tts_node | `length_scale`, `first_clause_words` | 0.8, 5 | Speaking rate; early first clause |
 | button_trigger_node | `custom_say_text` | introduction | SELECT phrase |
+| assistant_mode_node | `online_default` | aletta | Who answers online until F1 or the cockpit chooses: `aletta` / `unitree` |
 | assistant_mode_node | `unitree_assistant`, `unload_llm_online` | auto, true | `off` / `auto` / `leave`; unload Ollama while Unitree answers (see [Unitree's built-in assistant](#unitrees-built-in-assistant)) |
 | wake_word_node | `takeover_from_unitree` | false | Let "Aletta" interrupt the Unitree GPT while online |
 
@@ -566,7 +567,7 @@ voice, then female voice"). `assistant_mode_node` decides who answers.
 | Value | Who answers | What happens to `chat_go` |
 |-------|-------------|---------------------------|
 | `off` | Aletta | Switched off at start and kept off |
-| `auto` (robot config) | **Robot on Wi-Fi:** only the official Unitree GPT (English: its ASR, cloud GPT and voice through `audio_player_service`, all on the robot's own computer); "Aletta" is ignored. **Offline:** Aletta on the Jetson | On while online, off when offline |
+| `auto` (robot config) | **Robot on Wi-Fi:** the one named by `online_default` (robot config: `aletta`) until F1 or the cockpit chooses the other. The official Unitree GPT (English: its ASR, cloud GPT and voice through `audio_player_service`, all on the robot's own computer) then answers alone and "Aletta" is ignored. **Offline:** Aletta on the Jetson | On only while Unitree's assistant is chosen and the robot is online |
 | `leave` | Aletta | Never touched; both may answer |
 
 How it works:
@@ -587,8 +588,8 @@ How it works:
   and `stt_node` ignores triggers (including F1), so Aletta stays silent; the
   handover waits for an open Aletta session to close. Going offline hands back
   to Aletta immediately.
-- **Who answers** (`auto`): while the robot reports Wi-Fi/internet, only the
-  official Unitree GPT (`chat_go` on; start with "Hey, robot"). The Jetson
+- **While Unitree's assistant is chosen** (`auto`, robot online), only the
+  official Unitree GPT answers (`chat_go` on; start with "Hey, robot"). The Jetson
   pipeline stays idle: "Aletta" and false wakes are ignored
   (`takeover_from_unitree: false`), and Ollama's model is unloaded
   (`unload_llm_online`: frees 2.2 GB in 0.01 s). When the robot goes offline,
@@ -599,7 +600,10 @@ How it works:
   then forces Aletta (`chat_go` off, LLM loaded, "ready" announced, session
   opened via `/g1/voice/session_request`) or returns to Unitree (Aletta's
   session closed, `chat_go` on, LLM unloaded). Going offline clears the F1
-  choice; back online, Unitree is the default again.
+  choice; back online, `online_default` answers again.
+- **`online_default: aletta`** keeps Aletta's LLM loaded, so the head-camera VLM
+  (`g1-head-vlm`), which shares the GPU, stays paused except for "what do you
+  see?". `unitree` restores the old behaviour: Unitree's assistant online.
 - **Optional takeover** (`takeover_from_unitree: true` in `wake_word_node`):
   "Aletta" opens an Aletta session even online; `chat_go` is switched off
   (~0.1 s) until the session closes, then on again (~3 s; say "Hey, robot"
