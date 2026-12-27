@@ -391,6 +391,8 @@ class Endpointer:
     * After speech: stop on ``silence`` s of trailing quiet, or
       ``max_utterance`` s after the onset. The limit counts from when the
       user starts talking, so a question that begins late is never cut off.
+    * ``hear_quietly`` lowers the onset level for this turn: somebody is
+      certainly talking, because the wake word was just recognised.
     """
 
     def __init__(self, rate, threshold, max_utterance=10.0, max_wait=8.0,
@@ -409,6 +411,28 @@ class Endpointer:
         self._speech_run = 0
         self._silence = 0
         self.last_speech = 0  # sample index where speech was last heard
+        self.typical = 0.0    # highest smoothed level: what the onset level is compared with
+        self._chunks = []     # (rms, samples) until speech starts, for hear_quietly
+
+    def hear_quietly(self, onset_threshold, since=0):
+        """
+        Use a lower onset level from sample ``since`` on, also for audio already fed.
+
+        The wake word is recognised 0.3-1.0 s after it was said, often while
+        the question is being spoken: that part has to be judged again.
+        """
+        if self.onset is not None or onset_threshold >= self.onset_threshold:
+            return
+        self.onset_threshold = max(self.threshold, onset_threshold)
+        chunks, total = self._chunks, self.total
+        self.total, self._rms, self._speech_run, self._chunks = 0, [], 0, []
+        for rms, n_samples in chunks:
+            if self.total + n_samples > since:
+                self.feed(rms, n_samples)
+            else:                       # still smooths what follows: a click is no speech
+                self.total += n_samples
+                self._rms = (self._rms + [rms])[-self.smooth:]
+        self.total = total
 
     def trailing_silence(self):
         """Seconds of audio after the last speech (the end-of-turn wait)."""
@@ -419,7 +443,11 @@ class Endpointer:
         self.total += n_samples
         self._rms = (self._rms + [rms])[-self.smooth:]
         level = self.threshold if self.onset is not None else self.onset_threshold
-        if sorted(self._rms)[len(self._rms) // 2] >= level:
+        smoothed = sorted(self._rms)[len(self._rms) // 2]
+        self.typical = max(self.typical, smoothed)
+        if self.onset is None:
+            self._chunks.append((rms, n_samples))
+        if smoothed >= level:
             self._speech_run += n_samples
             self._silence = 0
             self.last_speech = self.total

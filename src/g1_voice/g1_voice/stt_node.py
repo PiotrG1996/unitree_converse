@@ -157,6 +157,12 @@ class STTNode(Node):
         # A turn only starts on clearly voiced sound: room ~0.005, the robot's
         # fading echo <= 0.013, a person talking 0.03-0.13 (int16 RMS / 32768).
         self.speech_start_threshold = p('speech_start_threshold', 0.02)
+        # Somebody a little farther away peaks at 0.03 but stays below 0.02 on
+        # average, and was taken for silence (27 Dec 2026) although "Aletta" was
+        # recognised in that very turn. For so long after her name a turn starts
+        # at this lower level. 0.0 seconds: off.
+        self.named_start_threshold = p('named_start_threshold', 0.012)
+        self.named_window = p('named_window_sec', 8.0)
         self.silence_duration = p('silence_duration', 1.2)
         # Max silence before the user starts talking (then an empty turn).
         self.max_wait = p('max_wait_for_speech', 8.0)
@@ -267,6 +273,7 @@ class STTNode(Node):
         self._wakes = deque(maxlen=8)  # wall times of recent wake detections
         self._last_audio_end = 0.0     # wall time the previous turn's audio ended
         self._start_wake = None        # detection the current turn started from
+        self._only_name = False        # the last turn held the name and nothing else
         self._session_language = None  # language of the last turn this session
         # Rolling mic buffer (UDP mic): [(arrival wall time, float32 chunk)].
         self._mic_lock = threading.Lock()
@@ -429,7 +436,9 @@ class STTNode(Node):
             except Exception as exc:  # noqa: BLE001 - keep the worker alive
                 self.get_logger().error('Turn failed: {}'.format(exc))
             finally:
-                if not published:
+                # Only the name: she was called, so this is no empty turn, and
+                # the next one waits for the question.
+                if not published and not self._only_name:
                     self._publish_status('empty_turn')
                 self._publish_status('idle')
                 self._last_turn_end = time.monotonic()
@@ -442,6 +451,18 @@ class STTNode(Node):
             # session closes after max_empty_turns (wake_word_node).
             if self.continuous_mode and not published and not self._abort:
                 self._trigger.set()
+
+    def _named_at(self, now):
+        """Wall time of the last "Aletta" if it still lowers the start level, else None."""
+        wakes = [w for w in list(self._wakes) if 0.0 <= now - w < self.named_window]
+        if not wakes:
+            return None
+        with self._echo_lock:
+            quiet = self._echo.quiet_for()
+        # She has spoken since: her own fading voice (<= 0.013) must not start a turn.
+        if quiet is None or now - quiet > max(wakes):
+            return None
+        return max(wakes)
 
     def _turn_start(self):
         """
@@ -492,6 +513,7 @@ class STTNode(Node):
         return audio[int(cut * self.sample_rate):], cut
 
     def _run_turn(self):
+        self._only_name = False
         self._publish_status('recording')
         audio, endpoint, end_wall = self._record(self._turn_start())
         self._last_audio_end = end_wall
@@ -499,8 +521,10 @@ class STTNode(Node):
             return False  # no speech: an empty turn
         full_audio = audio
         audio, cut = self._trim_name(audio, endpoint, end_wall)
+        level = getattr(endpoint, 'onset_threshold', self.speech_start_threshold)
         if not has_speech(audio, self.sample_rate, self.silence_threshold,
-                          onset_threshold=self.speech_start_threshold):
+                          onset_threshold=level):
+            self._only_name = cut is not None
             self.get_logger().info('Only the name was said; still listening')
             return False
 
@@ -727,6 +751,14 @@ class STTNode(Node):
                 if chunk is None or not chunk.size:
                     continue
                 chunks.append(chunk)
+                if (self.use_udp_mic and not pending and endpoint.onset is None
+                        and endpoint.onset_threshold > self.named_start_threshold):
+                    now = time.time()                # the audio read so far ends now
+                    named = self._named_at(now)
+                    if named is not None:
+                        ago = now - named + self.wake_audio_offset
+                        since = endpoint.total - int(ago * self.sample_rate)
+                        endpoint.hear_quietly(self.named_start_threshold, max(0, since))
                 if not endpoint.feed(float(np.sqrt(np.mean(chunk ** 2))), chunk.size):
                     break
         finally:
@@ -739,10 +771,11 @@ class STTNode(Node):
         if endpoint.onset is None:
             # Nobody spoke: never let Whisper "transcribe" silence.
             self.get_logger().info(
-                'No speech in {:.1f}s (loudest {:.3f}, start threshold {})'.format(
+                'No speech in {:.1f}s (loudest {:.3f}, for a moment longer {:.3f}, '
+                'start threshold {})'.format(
                     endpoint.total / self.sample_rate,
                     max(float(np.sqrt(np.mean(c ** 2))) for c in chunks),
-                    self.speech_start_threshold))
+                    endpoint.typical, endpoint.onset_threshold))
             return None, endpoint, end_wall
         audio = np.concatenate(chunks)
         # 1 s pre-roll before the onset.
