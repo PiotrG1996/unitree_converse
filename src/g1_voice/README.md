@@ -134,6 +134,7 @@ selection, no-speech/confidence/hallucination filters.
 |---|---|---|
 | pub | `/g1/stt/transcript` | String: `"[USER_LANGUAGE:en\|pl]\n<text>"` |
 | pub | `/g1/stt/unsure` | String, as the transcript: what Whisper was unsure of, when a turn has nothing else; at most `max_unsure_replies` (3) in a row. Only to ask about, never to act on |
+| pub | `/g1/voice/state` | String, latched JSON: see `voice_fsm.py` |
 | pub | `/g1/stt/status` | String: `recording`, `transcribing`, `empty_turn`, `idle` |
 | sub | `/g1/voice/trigger`, `/g1/voice/stop_recording`, `/g1/voice/continuous_start`, `/g1/voice/continuous_stop` | Bool |
 | sub | `/g1/wake/detected`, `/g1/wake/session_state`, `/g1/voice/assistant_mode` | Float64, String |

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 pytest.importorskip('rclpy')
 from g1_voice import stt_node  # noqa: E402
+from g1_voice import voice_fsm as vf  # noqa: E402
 from g1_voice.logic import EchoGuard, Endpointer  # noqa: E402
 
 RATE, CHUNK = 16000, 2560        # 160 ms, like the G1 mic packets
@@ -37,7 +38,7 @@ class Mic:
             wake_trim_offset=0.2, wake_trim_max=1.5, silence_duration=1.2, max_wait=8.0,
             recording_duration=10.0, use_udp_mic=True, echo_tail=0.3, mic_ring_sec=4.0,
             _wakes=deque(maxlen=8), _start_wake=None, _last_audio_end=0.0, _abort=False,
-            _only_name=False, _stop=threading.Event(), _echo=self.echo,
+            _fsm=vf.VoiceFsm(), _voice=None, _stop=threading.Event(), _echo=self.echo,
             _echo_lock=threading.Lock(), _stop_live=lambda: None,
             _start_live=lambda _from: ([], self), _publish_status=self.status.append,
             get_logger=lambda: SimpleNamespace(info=self.log.append, warn=self.log.append)),
@@ -54,6 +55,13 @@ class Mic:
             self.node._wakes.append(self.now)
         level = self.levels.pop(0) if self.levels else ROOM
         return np.full(CHUNK, level, dtype=np.float32)
+
+    def turn(self):
+        """Run a turn as the worker does."""
+        self.node._fsm.listen()
+        outcome = self.node._run_turn()
+        self.node._fsm.end_turn(outcome)
+        return outcome
 
     def record(self):
         audio, endpoint, _end = self.node._record(self.now)
@@ -117,8 +125,8 @@ def test_off(monkeypatch):
 
 def test_only_the_name_is_no_empty_turn(monkeypatch):
     mic = Mic(monkeypatch, NAME, wakes=[2.1])
-    assert mic.node._run_turn() is False and mic.node._only_name
-    assert mic.node._run_turn() is False and not mic.node._only_name           # silence is
+    assert mic.turn() == vf.NAME
+    assert mic.turn() == vf.SILENT
 
 
 def test_lowering_the_level_keeps_a_turn_that_has_started():
@@ -128,3 +136,51 @@ def test_lowering_the_level_keeps_a_turn_that_has_started():
     onset, total = ep.onset, ep.total
     ep.hear_quietly(0.012)
     assert (ep.onset, ep.total, ep.onset_threshold) == (onset, total, 0.02)
+
+
+class FakeVoice:
+    """A voice detector that knows its chunks: 0.007 is a voice, however quiet; nothing else is."""
+
+    def reset(self):
+        self.seconds, self.voiced = 0.0, False
+
+    def feed(self, chunk):
+        self.voiced = bool(np.isclose(chunk[0], 0.007))
+        self.seconds = self.seconds + SEC if self.voiced else 0.0
+        return self.seconds
+
+    def longest(self, audio):
+        self.reset()
+        return max([self.feed(audio[i:i + CHUNK]) for i in range(0, audio.size, CHUNK)] or [0.0])
+
+
+def test_a_voice_starts_a_turn_at_any_level_and_keeps_it_going(monkeypatch):
+    levels = [ROOM] * 10 + [0.007] * 12 + [ROOM] * 20
+    assert Mic(monkeypatch, levels).record()[0] is None                        # by level: nothing
+    mic = Mic(monkeypatch, levels, _voice=FakeVoice())
+    mic.node._fsm.listen()
+    audio, endpoint = mic.record()
+    assert np.isclose(audio, 0.007).sum() == 12 * CHUNK and endpoint.by_voice
+    assert endpoint.onset == 10 * CHUNK
+    assert mic.node._fsm.state == vf.HEARING and mic.node._fsm.reason == 'a quiet voice'
+
+
+def test_a_short_sound_like_a_voice_starts_nothing(monkeypatch):
+    levels = ([ROOM] * 5 + [0.007] * 2) * 4 + [ROOM] * 40
+    assert Mic(monkeypatch, levels, _voice=FakeVoice()).record()[0] is None
+
+
+def test_a_command_begun_late_is_not_cut_off(monkeypatch):
+    levels = [ROOM] * 48 + [0.007] * 12 + [ROOM] * 20                          # at 7.7 s of 8
+    audio, _endpoint = Mic(monkeypatch, levels, _voice=FakeVoice()).record()
+    assert np.isclose(audio, 0.007).sum() == 12 * CHUNK
+
+
+def test_the_name_is_not_cut_inside_quiet_speech():
+    node = SimpleNamespace(sample_rate=RATE, silence_threshold=0.01, _start_wake=None,
+                           _wakes=[1001.9], wake_trim_offset=0.2, wake_trim_max=1.5,
+                           get_logger=lambda: SimpleNamespace(info=lambda *_: None))
+    audio = np.concatenate([np.full(int(RATE * s), level, dtype=np.float32) for s, level in (
+        (1.0, 0.001), (0.5, 0.008), (1.5, 0.008))])                             # no pause at all
+    out, cut = stt_node.STTNode._trim_name(node, audio, SimpleNamespace(onset=RATE), 1003.0)
+    assert out.size == audio.size or cut <= 1.0

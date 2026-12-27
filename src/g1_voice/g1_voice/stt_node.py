@@ -6,7 +6,12 @@ publishes the marker-prefixed text (see logic.tag_language) on
 /g1/stt/transcript.
 
 Turn status on /g1/stt/status: recording -> transcribing -> (empty_turn) ->
-idle. ``idle`` is always published, even if the turn crashes.
+idle. ``idle`` is always published, even if the turn crashes. The states
+of a turn and of the conversation are in voice_fsm.py; /g1/voice/state
+(latched JSON: state, reason, outcome) says where it is and why.
+
+A turn starts when somebody speaks: a voice recognised by its sound
+(voice_detector.py), however quiet, or any sound above a fixed level.
 
 In continuous mode (an open "Aletta" session) the next turn starts by itself
 after an empty turn; after a real transcript tts_node triggers it once the
@@ -36,6 +41,7 @@ default answerer) triggers outside an Aletta session are ignored; an
 
 import ctypes
 import glob
+import json
 import os
 import queue
 import socket
@@ -52,8 +58,10 @@ from std_msgs.msg import Bool, Float64, String
 
 from g1_voice.logic import (EchoGuard, Endpointer, board_play_state, choose_transcription,
                             filter_segments, has_speech, is_only_name, looks_like_noise,
-                            echoes_prompt, name_cut, open_multicast_socket,
+                            echoes_prompt, is_movement_stop, name_cut, open_multicast_socket,
                             snap_cut_to_pause, tag_language, whisper_device)
+from g1_voice import voice_fsm as vf
+from g1_voice.voice_detector import START_SEC, VoiceDetector
 
 # Vocabulary hints (Whisper initial_prompt): words people ask the robot about
 # that Whisper does not expect. On recorded G1 turns this turned "all of your
@@ -163,6 +171,8 @@ class STTNode(Node):
         # at this lower level. 0.0 seconds: off.
         self.named_start_threshold = p('named_start_threshold', 0.012)
         self.named_window = p('named_window_sec', 8.0)
+        # Start a turn on the sound of a voice too, at any level.
+        self.use_voice_detector = p('use_voice_detector', True)
         self.silence_duration = p('silence_duration', 1.2)
         # Max silence before the user starts talking (then an empty turn).
         self.max_wait = p('max_wait_for_speech', 8.0)
@@ -179,6 +189,8 @@ class STTNode(Node):
         # Whisper's combined rule: a likely-silent segment must also be confident.
         self.noisy_no_speech_prob = p('noisy_no_speech_prob', 0.5)
         self.noisy_min_avg_logprob = p('noisy_min_avg_logprob', -0.7)
+        # Quiet speech is misheard more often: below this she asks instead of acting.
+        self.quiet_min_avg_logprob = p('quiet_min_avg_logprob', -0.8)
         # Turns in a row that may be answered with a question instead of silence
         # when Whisper was unsure (robot_state_node asks); then they are empty turns.
         self.max_unsure_replies = p('max_unsure_replies', 3)
@@ -263,17 +275,16 @@ class STTNode(Node):
         self._trigger = threading.Event()
         self._stop = threading.Event()
         self._abort = False
-        self._busy = False
+        self._fsm = vf.VoiceFsm(self._on_voice_state, self.reply_timeout)
+        self._voice = self._load_voice_detector()
         self._echo = EchoGuard(self.echo_guard_sec)
         self._echo_lock = threading.Lock()
-        self._awaiting_reply_since = None
         self._unitree_mode = False
         self._ignored_trigger_at = -1e9
         self._last_turn_end = time.monotonic()
         self._wakes = deque(maxlen=8)  # wall times of recent wake detections
         self._last_audio_end = 0.0     # wall time the previous turn's audio ended
         self._start_wake = None        # detection the current turn started from
-        self._only_name = False        # the last turn held the name and nothing else
         self._session_language = None  # language of the last turn this session
         # Rolling mic buffer (UDP mic): [(arrival wall time, float32 chunk)].
         self._mic_lock = threading.Lock()
@@ -285,6 +296,10 @@ class STTNode(Node):
         # What was said when Whisper was unsure of it: to ask about, never to act on.
         self.unsure_pub = self.create_publisher(String, '/g1/stt/unsure', 10)
         self.status_pub = self.create_publisher(String, '/g1/stt/status', 10)
+        self.state_pub = self.create_publisher(
+            String, '/g1/voice/state',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self._on_voice_state(self._fsm.state, 'started')
         self.create_subscription(Bool, '/g1/voice/trigger', self._on_trigger, 10)
         self.create_subscription(
             Bool, '/g1/voice/stop_recording', self._on_stop, 10)
@@ -317,6 +332,25 @@ class STTNode(Node):
     def _declare(self, name, default):
         return self.declare_parameter(name, default).value
 
+    def _load_voice_detector(self):
+        """Without it she still hears by level, as before."""
+        if not self.use_voice_detector:
+            return None
+        try:
+            detector = VoiceDetector()
+            detector.feed(np.zeros(1024, dtype=np.float32))
+            return detector
+        except Exception as exc:  # noqa: BLE001 - e.g. onnxruntime or the model is missing
+            self.get_logger().error(
+                'No voice detector ({}): quiet speech will be missed'.format(exc))
+            return None
+
+    def _on_voice_state(self, state, reason):
+        self.state_pub.publish(String(data=json.dumps({
+            'state': state, 'reason': reason, 'outcome': self._fsm.outcome,
+            'session': self._fsm.session_open, 'stamp': time.time()})))
+        self.get_logger().info('Voice {}: {}'.format(state, reason))
+
     # ---------------------------------------------------------------- inputs
     def _on_trigger(self, msg):
         if not msg.data:
@@ -327,7 +361,7 @@ class STTNode(Node):
             self._ignored_trigger_at = time.monotonic()
             self.get_logger().info('Trigger ignored: Unitree assistant is answering')
             return
-        if self._busy:
+        if self._fsm.in_turn():
             self.get_logger().info('Trigger ignored: turn already running')
             return
         self._stop.clear()
@@ -347,10 +381,11 @@ class STTNode(Node):
     def _on_continuous_start(self, msg):
         if msg.data:
             self.continuous_mode = True
+            self._fsm.open_session()
             self._session_language = None
             self._unsure_replies = 0
             if (time.monotonic() - self._ignored_trigger_at < 2.0
-                    and not self._busy):
+                    and not self._fsm.in_turn()):
                 self._ignored_trigger_at = -1e9
                 self._stop.clear()
                 self._abort = False
@@ -370,7 +405,8 @@ class STTNode(Node):
             self.continuous_mode = False
             self._session_language = None
             self._trigger.clear()
-            if self._busy:
+            self._fsm.close_session()
+            if self._fsm.in_turn():
                 self._abort = True
                 self._stop.set()
 
@@ -393,21 +429,17 @@ class STTNode(Node):
             self._echo.set('board', playing)
 
     def _on_reply(self, _msg):
-        self._awaiting_reply_since = None
+        self._fsm.answered()
 
     def _echo_active(self):
         with self._echo_lock:
             return self._echo.active()
 
-    def _awaiting_reply(self):
-        since = self._awaiting_reply_since
-        return since is not None and time.monotonic() - since < self.reply_timeout
-
     def _watchdog(self):
         """Restart listening in a session when no reply re-triggered us."""
-        if (self.continuous_mode and not self._busy
+        if (self.continuous_mode and not self._fsm.in_turn()
                 and not self._trigger.is_set() and not self._echo_active()
-                and not self._awaiting_reply()
+                and not self._fsm.answering()
                 and time.monotonic() - self._last_turn_end > self.watchdog_interval):
             self.get_logger().info('Watchdog: listening again')
             self._trigger.set()
@@ -429,27 +461,29 @@ class STTNode(Node):
                 self._trigger.clear()
                 self.get_logger().info('Turn cancelled before recording')
                 continue
-            self._busy = True
-            published = False
+            outcome = vf.FAILED
             try:
-                published = self._run_turn()
+                self._fsm.listen()
+                outcome = self._run_turn()
             except Exception as exc:  # noqa: BLE001 - keep the worker alive
                 self.get_logger().error('Turn failed: {}'.format(exc))
             finally:
                 # Only the name: she was called, so this is no empty turn, and
                 # the next one waits for the question.
-                if not published and not self._only_name:
+                if outcome not in (vf.HEARD, vf.UNSURE, vf.NAME):
                     self._publish_status('empty_turn')
                 self._publish_status('idle')
                 self._last_turn_end = time.monotonic()
                 self._trigger.clear()
-                self._busy = False
+                if self._fsm.in_turn():        # else it is ANSWERING, or has been answered
+                    self._fsm.end_turn(outcome)
                 # After the reply is on its way: decoding fragments the heap
                 # again, and a trim takes milliseconds.
                 release_freed_memory()
             # In a session, an empty turn listens again right away; the
             # session closes after max_empty_turns (wake_word_node).
-            if self.continuous_mode and not published and not self._abort:
+            if (self.continuous_mode and outcome not in (vf.HEARD, vf.UNSURE)
+                    and not self._abort):
                 self._trigger.set()
 
     def _named_at(self, now):
@@ -502,7 +536,11 @@ class STTNode(Node):
             return audio, None
         # Only ever cut inside a pause: the detection can come up to ~1 s
         # after the name, i.e. already inside the question.
-        snapped = snap_cut_to_pause(audio, self.sample_rate, cut, self.silence_threshold)
+        # Quiet speech is below the usual level throughout: judge a pause by its own peak.
+        frames = audio[:audio.size // 800 * 800].reshape(-1, 800)
+        peak = float(np.sqrt((frames ** 2).mean(axis=1)).max()) if len(frames) else 0.0
+        level = min(self.silence_threshold, 0.25 * peak) if peak else self.silence_threshold
+        snapped = snap_cut_to_pause(audio, self.sample_rate, cut, level)
         if snapped is None:
             self.get_logger().info(
                 'Name detected but no pause after it: keeping the whole turn')
@@ -513,21 +551,23 @@ class STTNode(Node):
         return audio[int(cut * self.sample_rate):], cut
 
     def _run_turn(self):
-        self._only_name = False
+        """Record and transcribe one turn; return its outcome (see voice_fsm)."""
         self._publish_status('recording')
         audio, endpoint, end_wall = self._record(self._turn_start())
         self._last_audio_end = end_wall
         if self._abort or audio is None or audio.size < self.sample_rate // 4:
-            return False  # no speech: an empty turn
+            return vf.STOPPED if self._abort else vf.SILENT
         full_audio = audio
         audio, cut = self._trim_name(audio, endpoint, end_wall)
         level = getattr(endpoint, 'onset_threshold', self.speech_start_threshold)
         if not has_speech(audio, self.sample_rate, self.silence_threshold,
-                          onset_threshold=level):
-            self._only_name = cut is not None
-            self.get_logger().info('Only the name was said; still listening')
-            return False
+                          onset_threshold=level) and not (
+                self._voice is not None and self._voice.longest(audio) >= START_SEC):
+            self.get_logger().info('Only the name was said; still listening'
+                                   if cut is not None else 'Too short for words')
+            return vf.NAME if cut is not None else vf.UNCLEAR
 
+        self._fsm.understand()
         self._publish_status('transcribing')
         timing = {'detect': 0.0, 'decode': 0.0}
 
@@ -572,26 +612,44 @@ class STTNode(Node):
         else:
             verdict = 'published'
         unsure = ' '.join(t for score, t in dropped if score <= self.max_no_speech_prob).strip()
+        if verdict == 'published' and self._too_unclear(text, kept, segments, endpoint):
+            self.get_logger().info('Quiet and unclear, not acted on: "{}"'.format(text))
+            verdict, unsure = 'empty', text
         if verdict == 'empty' and self._ask_about(unsure, language):
             verdict = 'unsure'
+        elif verdict in ('empty', 'hallucination') and self._voice_without_words(audio):
+            verdict, unsure = 'unsure', ''              # she asks to hear it again
         self._dump_turn(full_audio, segments, language, verdict, text or unsure, cut)
         if verdict == 'unsure':
             self._unsure_replies += 1
             # Like a transcript, the turn is answered: do not listen until then,
             # but no longer than 10 s should the answer never come.
-            self._awaiting_reply_since = time.monotonic() - self.reply_timeout + 10.0
+            self._fsm.end_turn(vf.UNSURE, answer_timeout=10.0)
             self.unsure_pub.publish(String(data=tag_language(unsure, language)))
-            return True
+            return vf.UNSURE
         if verdict != 'published':
-            return False
+            return {'name only': vf.NAME, 'aborted': vf.STOPPED}.get(verdict, vf.UNCLEAR)
         self._unsure_replies = 0
 
         self.get_logger().info('Transcript [{}]: "{}"'.format(language, text))
         if self.continuous_mode:
             self._session_language = language
-        self._awaiting_reply_since = time.monotonic()
+        self._fsm.end_turn(vf.HEARD)            # before the answer can arrive
         self.transcript_pub.publish(String(data=tag_language(text, language)))
-        return True
+        return vf.HEARD
+
+    def _too_unclear(self, text, kept, segments, endpoint):
+        """Return whether a quiet turn was understood too badly to act on; "stop" never is."""
+        if not getattr(endpoint, 'by_voice', False) or is_movement_stop(text):
+            return False
+        return min(s.avg_logprob for s in segments
+                   if s.text.strip() in kept) < self.quiet_min_avg_logprob
+
+    def _voice_without_words(self, audio):
+        """Return whether somebody in a session spoke, and Whisper made nothing of it."""
+        return (self._voice is not None and self.continuous_mode and not self._unitree_mode
+                and not self._abort and self._unsure_replies < self.max_unsure_replies
+                and self._voice.longest(audio) >= START_SEC)
 
     def _ask_about(self, text, language):
         """Return whether to answer an unsure turn instead of ignoring it."""
@@ -740,6 +798,8 @@ class STTNode(Node):
             close = source.close
 
         chunks = []
+        if self._voice is not None:
+            self._voice.reset()
         endpoint = Endpointer(self.sample_rate, self.silence_threshold,
                               self.recording_duration, self.max_wait,
                               self.silence_duration,
@@ -759,7 +819,15 @@ class STTNode(Node):
                         ago = now - named + self.wake_audio_offset
                         since = endpoint.total - int(ago * self.sample_rate)
                         endpoint.hear_quietly(self.named_start_threshold, max(0, since))
-                if not endpoint.feed(float(np.sqrt(np.mean(chunk ** 2))), chunk.size):
+                voice = voiced = 0.0
+                if self._voice is not None:
+                    voice = self._voice.feed(chunk)
+                    voiced = self._voice.voiced
+                going = endpoint.feed(float(np.sqrt(np.mean(chunk ** 2))), chunk.size,
+                                      voice if voice >= START_SEC else 0.0, bool(voiced))
+                if endpoint.onset is not None and self._fsm.state == vf.LISTENING:
+                    self._fsm.voice('a quiet voice' if endpoint.by_voice else 'a voice')
+                if not going:
                     break
         finally:
             close()

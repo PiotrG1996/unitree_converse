@@ -391,6 +391,8 @@ class Endpointer:
     * After speech: stop on ``silence`` s of trailing quiet, or
       ``max_utterance`` s after the onset. The limit counts from when the
       user starts talking, so a question that begins late is never cut off.
+    * A voice recognised as such (see voice_detector) starts a turn, and keeps
+      it going, at any level.
     * ``hear_quietly`` lowers the onset level for this turn: somebody is
       certainly talking, because the wake word was just recognised.
     """
@@ -411,6 +413,7 @@ class Endpointer:
         self._speech_run = 0
         self._silence = 0
         self.last_speech = 0  # sample index where speech was last heard
+        self.by_voice = False  # started by a voice, not by the level
         self.typical = 0.0    # highest smoothed level: what the onset level is compared with
         self._chunks = []     # (rms, samples) until speech starts, for hear_quietly
 
@@ -438,8 +441,13 @@ class Endpointer:
         """Seconds of audio after the last speech (the end-of-turn wait)."""
         return (self.total - self.last_speech) / self.rate if self.onset is not None else 0.0
 
-    def feed(self, rms, n_samples):
-        """Add one chunk; return False when the turn should end."""
+    def feed(self, rms, n_samples, voice=0.0, voiced=False):
+        """
+        Add one chunk; return False when the turn should end.
+
+        ``voice``: seconds of voice up to now, if long enough to start a turn;
+        ``voiced``: there was a voice in this chunk.
+        """
         self.total += n_samples
         self._rms = (self._rms + [rms])[-self.smooth:]
         level = self.threshold if self.onset is not None else self.onset_threshold
@@ -447,7 +455,10 @@ class Endpointer:
         self.typical = max(self.typical, smoothed)
         if self.onset is None:
             self._chunks.append((rms, n_samples))
-        if smoothed >= level:
+        if self.onset is None and voice > 0.0:
+            self.onset = max(0, self.total - int(voice * self.rate))
+            self.by_voice = True
+        if smoothed >= level or (voiced and self.onset is not None):
             self._speech_run += n_samples
             self._silence = 0
             self.last_speech = self.total
@@ -460,6 +471,8 @@ class Endpointer:
                 if self._silence >= self.silence_limit:
                     return False
         if self.onset is None:
+            if voiced and self.total < 2 * self.max_wait:
+                return True         # perhaps somebody has just started
             # Never give up while sound is coming in: confirming speech
             # through the smoothing window takes ~0.5 s.
             return (self.total < self.max_wait or rms >= self.onset_threshold
@@ -816,6 +829,7 @@ class Session:
     """
 
     BUSY = ('stt', 'reply', 'tts')
+    CALL_AGAIN = 15.0
 
     def __init__(self, max_duration=300.0, max_empty_turns=4,
                  base_cooldown=4.0, backoff=1.5, max_cooldown=30.0,
@@ -835,6 +849,7 @@ class Session:
         self.false_accepts = 0
         self.last_open = -1e9
         self.last_close = -1e9
+        self.last_refused = -1e9
         self._busy_since = {}
 
     def set_busy(self, name, busy):
@@ -854,6 +869,24 @@ class Session:
         # the backoff a no-op (sessions reopened 2-3 s after closing).
         return (not self.is_open and not self.busy()
                 and self.clock() - self.last_close >= self.cooldown)
+
+    def called(self):
+        """
+        "Aletta" while closed: True when a session may open now.
+
+        The cooldown is there for sounds taken for her name. Whoever calls her
+        twice within ``CALL_AGAIN`` s means it (27 Dec 2026: she ignored
+        four such calls).
+        """
+        if self.is_open or self.busy():
+            return False
+        now = self.clock()
+        again = now - self.last_refused <= self.CALL_AGAIN
+        if self.can_open() or again:
+            self.last_refused = -1e9
+            return True
+        self.last_refused = now
+        return False
 
     def open(self):
         self.is_open = True

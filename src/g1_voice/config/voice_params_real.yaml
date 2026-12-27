@@ -65,12 +65,15 @@
                                   # a person 0.03-0.13. At 0.010 noise and the echo tail started turns.
     named_start_threshold: 0.012  # the same for 8 s after "Aletta" was recognised, until she speaks herself:
     named_window_sec: 8.0         # quiet or distant speech peaks at 0.03 but averages less than 0.02. 0.0 s = off
+    use_voice_detector: true  # a voice starts a turn at any level, by its sound (voice_detector.py)
     silence_duration: 1.2     # trailing silence that ends a turn (was 2.5: +1.3 s per reply)
     max_no_speech_prob: 0.85  # drop Whisper segments above this
     min_avg_logprob: -1.0     # drop segments Whisper is unsure of: real turns -0.66..-0.88,
                               # invented ones ("God bless you all...") -1.01..-1.22. 0.0 = off
     noisy_no_speech_prob: 0.5   # ...and a segment with no-speech score above 0.5 must reach
     noisy_min_avg_logprob: -0.7 # logprob -0.7 (distant talk/noise: 0.58-0.65 / -0.79..-0.93)
+    quiet_min_avg_logprob: -0.8 # quiet speech (started by its sound only) less sure than this: she asks
+                                # instead of acting; "stop" is always obeyed
     mic_ring_sec: 4.0         # rolling mic buffer: wake turns start right after "Aletta"
     wake_audio_offset_sec: 1.5  # a wake-started turn looks back this far (the detection comes 0.3-1.0 s
                                 # after "Aletta"); the name is then cut at the pause after it

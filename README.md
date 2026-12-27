@@ -92,6 +92,7 @@ Nodes are started by [voice_real.launch.py](src/g1_voice/launch/voice_real.launc
 | `/g1/voice/continuous_start` / `_stop` | Bool | wake word, START -> stt, tts, wake word | Session opened / closed |
 | `/g1/wake/detected` | Float64 | wake word -> stt | Wall-clock time of a detection (turn start, or name cut) |
 | `/g1/wake/session_state` | String | wake word | `open` / `closed` |
+| `/g1/voice/state` | String (latched JSON) | stt -> anyone | `state` (`ASLEEP`, `READY`, `LISTENING`, `HEARING`, `UNDERSTANDING`, `ANSWERING`), `reason`, `outcome` of the last turn, `session` |
 | `/g1/stt/status` | String | stt -> wake word | `recording`, `transcribing`, `empty_turn`, `idle` |
 | `/g1/stt/transcript` | String | stt -> robot_state, tts, wake word | `"[USER_LANGUAGE:en]\n<text>"` |
 | `llm_prompt` | String | robot_state -> llm_node | Transcript plus `[ROBOT STATE]` block and reply-language instruction |
@@ -350,6 +351,8 @@ Per-node topics and all parameters: [src/g1_voice/README.md](src/g1_voice/README
 | `logic.py` | ROS-free logic: language markers, sentence splitting, Whisper filters and the language duel, `Endpointer`, `name_cut` / `has_speech`, the `Session` state machine, system summaries, finding the robot network by IP. Fully unit-tested. |
 | `wake_word_node.py` | Feeds every 80 ms mic frame to openWakeWord, applies the loudness and echo gates, runs the session. |
 | `wake_word_openwakeword.py` | Thin openWakeWord wrapper (deferred import, consecutive-frame confirmation). |
+| `voice_fsm.py` | The states of one spoken command, from "Aletta" to the answer, and which may follow which. No ROS. |
+| `voice_detector.py` | Recognises a voice by its sound, at any volume (Silero, CPU): it starts a turn that is too quiet for `speech_start_threshold`. |
 | `stt_node.py` | Ring buffer, one worker thread with one turn per trigger, name cut, Whisper. Can save each turn to `debug_audio_dir`. |
 | `tts_node.py` | Turn queue, persistent Piper process per voice, resampling, `AudioPlayer` with timeouts. |
 | `g1_audio_worker.py` | Separate process for `AudioClient.PlayStream`. |

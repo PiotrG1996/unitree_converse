@@ -202,7 +202,7 @@ class WakeWordNode(Node):
                         'Aletta ({:.2f}) ignored: turn in progress'.format(score))
                     return
                 self.get_logger().info('Aletta ({:.2f}) in session: new turn'.format(score))
-            elif session.can_open():
+            elif session.called():
                 session.open()
                 if self._unitree_mode:
                     self.get_logger().info('Aletta takes over from Unitree GPT')
@@ -212,7 +212,8 @@ class WakeWordNode(Node):
                 self.get_logger().info('Session OPEN (Aletta {:.2f})'.format(score))
             else:
                 self.get_logger().info(
-                    'Aletta ({:.2f}) ignored: cooldown/busy'.format(score))
+                    'Aletta ({:.2f}) not answered: {}'.format(
+                        score, 'busy' if session.busy() else 'cooldown, call again'))
                 return
             self.detected_pub.publish(Float64(data=detected_at))
             self.trigger_pub.publish(Bool(data=True))

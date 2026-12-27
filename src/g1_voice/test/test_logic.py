@@ -265,6 +265,19 @@ class SessionTest(unittest.TestCase):
         self.s.on_transcript()
         self.assertFalse(self.s.on_empty_turn())
 
+    def test_calling_twice_opens_in_the_cooldown(self):
+        self.s.open()
+        self.s.close()
+        self.assertFalse(self.s.called())
+        self.clock.now += 3
+        self.assertTrue(self.s.called())
+        self.s.open()
+        self.assertFalse(self.s.called())       # already open
+        self.s.close()
+        self.assertFalse(self.s.called())
+        self.s.set_busy('tts', True)
+        self.assertFalse(self.s.called())       # she is speaking
+
     def test_false_accept_backoff_and_reset(self):
         self.s.open()
         self.s.close()

@@ -326,9 +326,10 @@ class RobotStateNode(Node):
     def _on_unsure(self, msg):
         """Answer a turn Whisper was unsure of (stt_node waits for the reply)."""
         language, text = split_language(msg.data)
-        if not text or self.assistant_mode != 'aletta':
+        # No text: a voice without words. She asks to hear it again.
+        if not language or self.assistant_mode != 'aletta':
             return
-        self.unsure.on_unsure(text, language or 'en', uuid.uuid4().hex)
+        self.unsure.on_unsure(text, language, uuid.uuid4().hex)
 
     def _on_transcript(self, msg):
         language, text = split_language(msg.data)
