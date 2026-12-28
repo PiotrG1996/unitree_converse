@@ -44,9 +44,31 @@ class Ports:
     """
 
 
+try:  # arm gestures (unitree_os ros2_ws); without it none is recognised either
+    from g1_navigation_ai.skills.gestures import GESTURES, RELEASE
+except ImportError:
+    GESTURES, RELEASE = {}, ''
+
+
+def gesture_phrase(name, language):
+    """
+    Return what Aletta says when an arm gesture starts.
+
+    No end of it is a command: the microphone may catch it (see test_voice_actions).
+    """
+    _id, english, polish, _phrases = GESTURES.get(name, (0, 'a gesture', 'gest', ()))
+    text = english if language == 'en' else polish
+    text = text[0].upper() + text[1:]
+    if name == RELEASE:
+        return text + '.'
+    return text + _say(language, ', here it comes.', ', już się robi.')
+
+
 def skill_phrase(skill, language):
     """Return what Aletta says when a walk / turn command is sent (before it is carried out)."""
     args = skill['args']
+    if skill['skill'] == 'gesture':
+        return gesture_phrase(args['name'], language)
     if skill['skill'] == 'plan':
         phrases = [skill_phrase(step, language).rstrip('.') for step in args['steps']]
         return _say(language, ', then ', ', potem ').join(

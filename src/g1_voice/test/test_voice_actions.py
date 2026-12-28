@@ -586,11 +586,40 @@ def test_no_end_of_an_announced_plan_is_a_command():
                 assert parse(' '.join(words[start:])) is None, words[start:]
 
 
+def test_no_end_of_an_announced_gesture_is_a_command():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    from g1_navigation_ai.skills.gestures import GESTURES
+    for name in GESTURES:
+        for language in ('en', 'pl'):
+            words = skill_phrase({'skill': 'gesture', 'args': {'name': name}}, language).split()
+            for start in range(len(words)):
+                assert parse(' '.join(words[start:])) is None, words[start:]
+
+
+def test_a_gesture_is_asked_for_and_announced_when_accepted():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    ports = FakePorts()
+    skills = SkillDispatcher(ports)
+    skills.request(parse('Aletta, shake hands.'), 'en', 'a')
+    assert not ports.replies
+    skills.on_status(status('a', 'accepted', 'gesture shake_hand'))
+    assert ports.replies == [('en', 'A handshake, here it comes.')]
+
+
 # Messages as the skill server, the safety supervisor and the approach node write them
 # -> a part of what Aletta says.
 MONITOR = 'autonomy stopped (/approach_safety_monitor): '
 STOP = 'obstacle stop (/approach_safety_monitor): '
 REFUSALS = [
+    ('refusing gesture 26: the robot is walking; gestures only while it stands still',
+     'stand still'),
+    ('refusing gesture 26: another gesture is still playing', 'still busy'),
+    ('the arms are holding a gesture: release them first (99)', 'still busy'),
+    ('refusing gesture 26: motion is not armed (arm it on the Teleop tab)', 'arm me'),
+    ('refusing gesture 26: the e-stop is latched', 'emergency stop'),
+    ('refusing gesture 26: robot mode FSM 1 does not allow gestures, needs one of [500, 501, 801] '
+     '(stand the robot up first)', 'upright'),
+    ('the gesture service is not running', 'do not answer'),
     (MONITOR + 'something low 0.30 m ahead', 'in the way'),
     (STOP + 'safe distance violation: 0.35 m < 0.40 m', 'in the way'),
     (STOP + 'safe distance violation: 0.35 m < 0.40 m; step back first', 'more room'),
