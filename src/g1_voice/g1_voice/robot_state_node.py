@@ -36,7 +36,8 @@ from g1_voice.logic import (
     sounds_like_movement, split_language, summarize_graph, tag_language,
 )
 from g1_voice.voice_actions import (
-    SkillDispatcher, unclear_movement_phrase, UnsureSpeech, VisionOrchestrator)
+    mission_names, MissionAnnouncer, SkillDispatcher, unclear_movement_phrase, UnsureSpeech,
+    VisionOrchestrator)
 
 try:  # camera questions, approach actions and interaction events (unitree_os ros2_ws)
     from unitree_os_interfaces.action import ApproachObject
@@ -47,9 +48,9 @@ except ImportError:  # the rest of the voice pipeline must work without it
     HAVE_INTERFACES = False
 
 try:  # walk / turn / stop phrases for the skill server (unitree_os ros2_ws, g1_navigation_ai)
-    from g1_navigation_ai.skills.skill_logic import parse_spoken_command
+    from g1_navigation_ai.skills.skill_logic import find_mission, parse_spoken_command
 except ImportError:  # the voice pipeline must work without it
-    parse_spoken_command = None
+    find_mission = parse_spoken_command = None
 
 MOTION_MODES = {0: 'idle', 1: 'balancing', 2: 'walking', 3: 'running'}
 LANGUAGE_NAMES = {'en': 'English', 'pl': 'Polish'}
@@ -138,6 +139,17 @@ class RobotStateNode(Node):
             QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_timer(1.0, self.skills.check_replies)
+        self.mission_names = ()  # that the skill server has; "find a person" starts find_person
+        self.create_subscription(
+            String, '/g1/missions', self._on_missions,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        if self.declare_parameter('mission_announcements', True).value:
+            self.missions = MissionAnnouncer(ports, lambda: self.vision.language)
+            self.create_subscription(
+                String, '/g1/mission/state', lambda m: self.missions.on_state(m.data),
+                QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
+                           durability=DurabilityPolicy.TRANSIENT_LOCAL))
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         if HAVE_INTERFACES:
             self.create_subscription(VLMStatus, '/vlm/status', self._on_vlm_status, latched)
@@ -208,6 +220,9 @@ class RobotStateNode(Node):
 
     def _on_skill_status(self, msg):
         self.skills.on_status(msg.data)
+
+    def _on_missions(self, msg):
+        self.mission_names = mission_names(msg.data)
 
     def _publish_vlm_reply(self, language, text):
         self.vlm_reply_pub.publish(String(data=tag_language(text, language)))
@@ -312,6 +327,10 @@ class RobotStateNode(Node):
         self.vision.stop_approach(language, request_id)
 
     def _request_skill(self, skill, language, request_id):
+        mission = find_mission(skill, self.mission_names) if find_mission else ''
+        if mission:
+            # Not behind approach_dry_run: the skill server starts it only when it is READY.
+            skill = {'skill': 'start_mission', 'args': {'name': mission}}
         steps = skill['args']['steps'] if skill['skill'] == 'plan' else [skill]
         if (any(step['skill'] == 'find_object' for step in steps)
                 and self.vision.approach_dry_run):

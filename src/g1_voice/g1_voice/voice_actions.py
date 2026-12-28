@@ -20,6 +20,7 @@ from g1_voice.refusals import refusal_phrase
 
 VLM_PHASE_TIMEOUT_SEC = 120.0   # every phase but 'query' (which has its own limit)
 SKILL_REPLY_TIMEOUT_SEC = 3.0   # the skill server did not answer at all
+ASK_AGAIN_SEC = 15.0            # not the same request for room more often than this
 CONFIRM_TIMEOUT_SEC = 30.0      # to answer "Did you say: ...?", from when it is asked
 
 
@@ -64,6 +65,24 @@ def gesture_phrase(name, language):
     return text + _say(language, ', here it comes.', ', już się robi.')
 
 
+def mission_names(raw):
+    """Return the names in a /g1/missions message (JSON text)."""
+    try:
+        return tuple(str(mission['name']) for mission in json.loads(raw)['missions'])
+    except (ValueError, KeyError, TypeError):
+        return ()
+
+
+def mission_phrase(name, language):
+    """Return what Aletta says while the skill server checks whether a mission can start."""
+    if name == 'find_person':
+        return _say(language, 'Looking for a person. One moment, please.',
+                    'Szukam osoby. Chwileczkę.')
+    # Not its name: "find chair" would be a command if the microphone caught it.
+    return _say(language, 'One moment, please. I am checking the room for my mission.',
+                'Chwileczkę. Sprawdzam miejsce na moją misję.')
+
+
 def skill_phrase(skill, language):
     """Return what Aletta says when a walk / turn command is sent (before it is carried out)."""
     args = skill['args']
@@ -73,6 +92,8 @@ def skill_phrase(skill, language):
         phrases = [skill_phrase(step, language).rstrip('.') for step in args['steps']]
         return _say(language, ', then ', ', potem ').join(
             phrases[:1] + [phrase[0].lower() + phrase[1:] for phrase in phrases[1:]]) + '.'
+    if skill['skill'] == 'start_mission':
+        return mission_phrase(args['name'], language)
     if skill['skill'] == 'find_object':
         return _say(language, 'Looking for: {}.'.format(args['name']),
                     'Szukam: {}.'.format(args['name']))
@@ -196,6 +217,72 @@ class SkillDispatcher:
                 self.ports.reply(language, _say(
                     language, 'Movement is not available right now.',
                     'Ruch nie jest teraz dostępny.'))
+
+
+def _mission_reason(reason, language):
+    """Return why a mission waits or ended, without step numbers and advice for the log."""
+    text = re.sub(r'^(round \d+, )?(step \d+ of \d+: )?(still blocked: )?', '', str(reason or ''))
+    text = re.sub(r'^stopped after (round \d+|[\d.]+ of [\d.]+ m): ', '', text)
+    return refusal_phrase(text.split(';')[0], language)
+
+
+class MissionAnnouncer:
+    """
+    Says hello with the gesture for a person it found, asks for room, says why it ended.
+
+    SkillDispatcher speaks only until a mission starts, and only if it was asked for
+    aloud. Plans are spoken requests, and are left to it. No end of a
+    sentence is a command (test_voice_actions checks this).
+    """
+
+    def __init__(self, ports, language):
+        """``language()`` -> 'en' or 'pl'."""
+        self.ports, self.language = ports, language
+        self.running = ''        # id of the mission
+        self.asked = None        # (text, time) of the last request for room
+        self.greeted = False     # once in a mission
+
+    def on_state(self, raw):
+        """Handle one /g1/mission/state message (JSON text)."""
+        try:
+            state = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(state, dict) or state.get('mission') == 'plan' or not state.get('id'):
+            return                              # no id: it is only being prepared
+        if state.get('state') != 'IDLE':
+            if state['id'] != self.running:
+                self.running, self.asked, self.greeted = state['id'], None, False
+            if (not self.greeted and state.get('skill') == 'gesture'
+                    and 'person' in (state.get('sighted') or ())):
+                self.greeted = True
+                self.ports.reply(self.language(), _say(self.language(), 'Hello!', 'Cześć!'))
+            if state.get('state') == 'WAITING':
+                self._ask_for_room(state.get('reason'))
+        elif state['id'] == self.running:       # not one that ended before this node started
+            self.running = ''
+            self._say_the_end(state)
+
+    def _ask_for_room(self, reason):
+        language, now = self.language(), self.ports.now()
+        text = _mission_reason(reason, language) + _say(
+            language, ' Could you give me some room, please?',
+            ' Czy mogę prosić o trochę miejsca?')
+        if self.asked and self.asked[0] == text and now - self.asked[1] < ASK_AGAIN_SEC:
+            return
+        self.asked = (text, now)
+        self.ports.reply(language, text)
+
+    def _say_the_end(self, state):
+        language = self.language()
+        if state.get('result') == 'succeeded':
+            text = _say(language, 'My mission is complete.', 'Moja misja jest zakończona.')
+        elif state.get('result') == 'canceled':
+            text = _say(language, 'My mission was ended early.', 'Moja misja została przerwana.')
+        else:
+            text = _say(language, 'I had to end my mission. ', 'Moja misja musiała się skończyć. '
+                        ) + _mission_reason(state.get('reason'), language)
+        self.ports.reply(language, text)
 
 
 _YES = frozenset((

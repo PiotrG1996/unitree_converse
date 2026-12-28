@@ -11,8 +11,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from g1_voice.refusals import refusal_phrase, UNKNOWN  # noqa: E402
 from g1_voice.voice_actions import (  # noqa: E402
-    confirm_phrase, SkillDispatcher, skill_phrase, unclear_movement_phrase, UnsureSpeech,
-    VisionOrchestrator, yes_or_no)
+    confirm_phrase, mission_names, mission_phrase, MissionAnnouncer, SkillDispatcher,
+    skill_phrase, unclear_movement_phrase, UnsureSpeech, VisionOrchestrator, yes_or_no)
 
 
 class Future:
@@ -501,6 +501,38 @@ def test_find_phrase():
     assert skill_phrase(find, 'pl') == 'Szukam: chair.'
 
 
+def test_a_mission_asked_for_aloud():
+    ports = FakePorts()
+    skills = SkillDispatcher(ports)
+    find = {'skill': 'start_mission', 'args': {'name': 'find_person'}}
+    for rid, language in (('a', 'en'), ('b', 'pl'), ('c', 'en')):
+        skills.request(find, language, rid)
+        skills.on_status(status(rid, 'accepted'))
+    skills.on_status(status('a', 'succeeded', 'started'))        # the rest is MissionAnnouncer's
+    skills.on_status(status('b', 'canceled', 'stopped on request'))
+    skills.on_status(status('c', 'rejected', 'only 0.8 m free ahead: 1.5 m needed'))
+    assert ports.skills[0] == dict(find, id='a')
+    assert ports.replies == [('en', 'Looking for a person. One moment, please.'),
+                             ('pl', 'Szukam osoby. Chwileczkę.'),
+                             ('en', 'Looking for a person. One moment, please.'),
+                             ('en', 'I need more free floor in front of me.')]
+
+
+def test_mission_names():
+    assert mission_names('{"missions": [{"name": "find_person"}]}') == ('find_person',)
+    for junk in ('', '[]', '{}', '{"missions": [1]}'):
+        assert mission_names(junk) == ()
+
+
+def test_no_end_of_a_mission_phrase_is_a_command():
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    for name in ('find_person', 'find_chair', 'clap_patrol'):
+        for language in ('en', 'pl'):
+            words = mission_phrase(name, language).split()
+            for start in range(len(words)):
+                assert parse(' '.join(words[start:])) is None
+
+
 def test_no_part_of_the_unclear_movement_hint_is_a_command():
     parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
     for language in ('en', 'pl'):
@@ -669,6 +701,11 @@ REFUSALS = [
     ('something 0.30 m ahead and no way round (2 detours used)', 'in the way'),
     ('emergency stop: safe distance violation: 0.35 m < 0.40 m', 'in the way'),
     ('approach_object is not running', 'not running'),
+    ('only 0.15 m free ahead right: 0.2 m needed all round', 'more room around me'),
+    ('only 0.8 m free ahead: 1.5 m needed', 'free floor'),
+    ('the camera does not see the way ahead', 'do not show me enough'),
+    ('the head camera sends no pictures', 'do not show me enough'),
+    ('find_person is still running', 'busy'),
 ]
 
 
@@ -789,3 +826,102 @@ def test_her_own_question_neither_moves_the_robot_nor_answers_itself():
         for start in range(len(words)):
             end = ' '.join(words[start:])
             assert parse(end) is None and yes_or_no(end) is not True, end
+
+
+# ---- missions started in the cockpit or a terminal
+
+AHEAD = ('stopped after 0.9 of 1.0 m: obstacle stop (/approach_safety_monitor): safe distance '
+         'violation: 0.37 m < 0.40 m; step back first')
+RIGHT = ('turned only 86 of 178 degrees in 18 s: lidar shield: something 0.08 m from the body '
+         'toward 289 deg; the other way is free')
+MISSION_ENDS = (
+    ('failed', 'round 3, step 1 of 6: still blocked: ' + AHEAD, 'in the way'),
+    ('failed', 'stopped after round 1: the battery is at 19 %, under 20 %', 'battery'),
+    ('failed', 'stopped after round 4: no battery reading', 'battery'),
+    ('failed', 'the time limit of 300 s is over', 'too long'),
+    ('failed', 'round 1, step 3 of 6: the arms were not lowered: no gesture service', 'arms'),
+    ('failed', 'internal error, see the log', 'reason is in the log'),
+    ('canceled', 'stopped in the cockpit', 'ended early'),
+    ('succeeded', 'walked 1.0 m', 'complete'))
+
+
+def announcer(language='en'):
+    ports = FakePorts()
+    return ports, MissionAnnouncer(ports, lambda: language)
+
+
+def mission(state, reason='', result='', rid='m1', name='clap_patrol'):
+    return json.dumps({'id': rid, 'mission': name, 'state': state, 'reason': reason,
+                       'result': result})
+
+
+def test_a_waiting_mission_asks_for_room_but_does_not_nag():
+    ports, a = announcer()
+    a.on_state(mission('RUNNING', 'started'))
+    assert ports.replies == []
+    a.on_state(mission('WAITING', AHEAD))
+    a.on_state(mission('RUNNING', 'the way is clear again'))
+    a.on_state(mission('WAITING', AHEAD.replace('0.37', '0.35')))
+    assert ports.replies == [('en', 'Something is in the way in front of me. '
+                                    'Could you give me some room, please?')]
+    a.on_state(mission('WAITING', RIGHT))
+    assert 'on my right side' in ports.replies[1][1]
+    ports.time += 16.0
+    a.on_state(mission('WAITING', RIGHT))
+    assert len(ports.replies) == 3
+
+
+@pytest.mark.parametrize('language, hello', [('en', 'Hello!'), ('pl', 'Cześć!')])
+def test_a_person_who_is_found_is_greeted_with_the_gesture_once(language, hello):
+    def seen(rid, *names, skill='gesture'):
+        return json.dumps(dict(
+            json.loads(mission('RUNNING', rid=rid)), sighted=names, skill=skill))
+    ports, a = announcer(language)
+    a.on_state(seen('m1'))
+    a.on_state(seen('m1', 'chair'))
+    a.on_state(seen('m1', 'person', skill='find_object'))
+    assert ports.replies == []
+    a.on_state(seen('m1', 'person'))
+    a.on_state(seen('m1', 'chair', 'person'))
+    assert ports.replies == [(language, hello)]
+    a.on_state(seen('m2', 'person'))
+    assert len(ports.replies) == 2
+
+
+@pytest.mark.parametrize('result, reason, part', MISSION_ENDS)
+def test_the_end_of_a_mission_is_said_once(result, reason, part):
+    ports, a = announcer()
+    a.on_state(mission('RUNNING'))
+    for _ in range(2):
+        a.on_state(mission('IDLE', reason, result))
+    assert len(ports.replies) == 1 and part in ports.replies[0][1]
+
+
+def test_nothing_is_said_about_old_missions_preparing_or_plans():
+    ports, a = announcer()
+    a.on_state(mission('IDLE', AHEAD, 'failed'))          # latched, from before this node started
+    a.on_state(json.dumps({'state': 'PREPARING', 'mission': 'clap_patrol', 'reason': 'x'}))
+    a.on_state(json.dumps({'state': 'IDLE', 'mission': '', 'reason': '', 'result': ''}))
+    a.on_state(mission('WAITING', AHEAD, name='plan'))
+    for junk in ('', '[]', 'null', '{"state": "WAITING"}'):
+        a.on_state(junk)
+    assert ports.replies == []
+
+
+def test_no_end_of_an_announcement_is_a_command():
+    from g1_voice.logic import is_movement_stop
+    parse = pytest.importorskip('g1_navigation_ai.skills.skill_logic').parse_spoken_command
+    for language in ('en', 'pl'):
+        ports, a = announcer(language)
+        for reason in (AHEAD, RIGHT):
+            a.on_state(mission('WAITING', reason))
+        for result, reason, _part in MISSION_ENDS:
+            a.on_state(mission('RUNNING'))
+            a.on_state(mission('IDLE', reason, result))
+        assert len(ports.replies) == 2 + len(MISSION_ENDS)
+        for _language, text in ports.replies:
+            assert not any(c in text for c in '/_()<>'), text
+            words = text.split()
+            for start in range(len(words)):
+                end = ' '.join(words[start:])
+                assert parse(end) is None and not is_movement_stop(end), end

@@ -1,5 +1,6 @@
 import os
 import sys
+from types import SimpleNamespace
 
 from builtin_interfaces.msg import Time
 import pytest
@@ -57,3 +58,21 @@ def test_no_event_is_published_without_the_interfaces():
     node.interaction_pub = None
 
     RobotStateNode._publish_interaction_event(node, 'r', 'src', 'type', 'status', 'text')
+
+
+@pytest.mark.parametrize('missions, name, sent, told', [
+    (('find_person',), 'person', {'skill': 'start_mission', 'args': {'name': 'find_person'}}, 0),
+    (('find_person',), 'chair', None, 1),       # no such mission: approach_dry_run holds
+    ((), 'person', None, 1)])
+def test_find_a_person_starts_the_mission(missions, name, sent, told):
+    pytest.importorskip('g1_navigation_ai.skills.skill_logic')
+    requests, replies = [], []
+    node = SimpleNamespace(
+        mission_names=missions, vision=SimpleNamespace(approach_dry_run=True),
+        skills=SimpleNamespace(request=lambda skill, *_: requests.append(skill)),
+        _publish_vlm_reply=lambda *reply: replies.append(reply))
+
+    RobotStateNode._request_skill(
+        node, {'skill': 'find_object', 'args': {'name': name}}, 'en', 'r')
+
+    assert requests == ([sent] if sent else []) and len(replies) == told
